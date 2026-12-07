@@ -4,6 +4,33 @@ const https = require('https');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { sanitizeChatText, logServerNonFatal } = require('./server/utils/moderation');
+
+function loadLocalEnvFile() {
+  try {
+    const envPath = path.join(__dirname, '.env');
+    if (!fs.existsSync(envPath)) return;
+    const raw = fs.readFileSync(envPath, 'utf8');
+    raw.split(/\r?\n/).forEach((line) => {
+      const trimmed = String(line || '').trim();
+      if (!trimmed || trimmed.startsWith('#')) return;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) return;
+      const key = trimmed.slice(0, eqIdx).trim();
+      if (!key || (key in process.env)) return;
+      let val = trimmed.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      process.env[key] = val;
+    });
+  } catch (e) { logServerNonFatal('server', e); }
+}
+
+loadLocalEnvFile();
 
 const PORT = process.env.PORT || 4000;
 const DATA_DIR = process.env.DATA_DIR || __dirname;
@@ -18,6 +45,9 @@ const DECK_SHARES_FILE = path.join(DATA_DIR, 'deck-shares.json');
 const NEWS_FILE = path.join(DATA_DIR, 'news.json');
 const ADMIN_REPORTS_FILE = path.join(DATA_DIR, 'admin-reports.json');
 const DECK_RATINGS_FILE = path.join(DATA_DIR, 'deck-ratings.json');
+const META_POOL_FILE = path.join(DATA_DIR, 'meta-decks-pool.json');
+const META_SEEN_BATTLES_FILE = path.join(DATA_DIR, 'meta-seen-battles.json');
+const TELEMETRY_FILE = path.join(DATA_DIR, 'telemetry-stats.json');
 
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || 'tahakablann@gmail.com')
   .split(',')
@@ -115,7 +145,7 @@ try {
   const { DatabaseSync } = require('node:sqlite');
   sqliteDb = new DatabaseSync(path.join(DATA_DIR, 'royale-hub.db'));
   sqliteDb.exec(
-    'CREATE TABLE IF NOT EXISTS kv_store (store_key TEXT PRIMARY KEY, payload TEXT NOT NULL)'
+    'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; CREATE TABLE IF NOT EXISTS kv_store (store_key TEXT PRIMARY KEY, payload TEXT NOT NULL)'
   );
 } catch (e) {
   sqliteDb = null;
@@ -172,21 +202,78 @@ const CR_API_HOST =
   process.env.CR_API_HOST ||
   (USE_PROXY ? 'proxy.royaleapi.dev' : 'api.clashroyale.com');
 
-const SUPERCELL_API_KEY = (
-  process.env.CR_API_KEY ||
-  'eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiIsImtpZCI6IjI4YTMxOGY3LTAwMDAtYTFlYi03ZmExLTJjNzQzM2M2Y2NhNSJ9.eyJpc3MiOiJzdXBlcmNlbGwiLCJhdWQiOiJzdXBlcmNlbGw6Z2FtZWFwaSIsImp0aSI6IjVhMGM3MTRhLTdmZmUtNDhjYy1iODcxLTMwMWZiNjdmZjU0OSIsImlhdCI6MTc5NDk0MzI2Mywic3ViIjoiZGV2ZWxvcGVyLzdhZTkxODk5LWM3NDItNDRmOC04YWU4LTQ1NTdlMTM3ZjYxZSIsInNjb3BlcyI6WyJyb3lhbGUiXSwibGltaXRzIjpbeyJ0aWVyIjoiZGV2ZWxvcGVyL3NpbHZlciIsInR5cGUiOiJ0aHJvdHRsaW5nIn0seyJjaWRycyI6WyI3OC4xNzIuMjUxLjE0NCJdLCJ0eXBlIjoiY2xpZW50In1dfQ.p0GazxPRKbMADYeP13g91ejfklQUBkPaDCW371cHM5g36t_oX4wRmQepdPRRnuVdLp4eCFPKXs9GdpC5WJdeFw'
-).trim();
+const RAW_CR_KEY = String(process.env.CR_API_KEY || '').trim();
+const SUPERCELL_API_KEY =
+  RAW_CR_KEY && RAW_CR_KEY !== 'BURAYA_SUPERCELL_TOKEN_YAPISTIR' ? RAW_CR_KEY : '';
+console.log(
+  `[ENV] CR_USE_PROXY=${USE_PROXY ? 'true' : 'false'} (${CR_API_HOST}) | CR_API_KEY=${
+    SUPERCELL_API_KEY ? 'Yüklü' : 'Eksik'
+  }`
+);
+if (!SUPERCELL_API_KEY) {
+  console.warn('[WARN] CR_API_KEY ortam degiskeni tanimli degil; Supercell API istekleri kontrollu hata donecek.');
+}
+
+const CARDS_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 saat
+const EVENTS_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 saat
+const LEADERBOARD_CACHE_TTL_MS = 20 * 60 * 1000; // 20 dk
+const PLAYER_CACHE_TTL_MS = 90 * 1000; // 90 sn
+const CLAN_CACHE_TTL_MS = 4 * 60 * 1000; // 4 dk
+const ARENA_DECKS_TTL_MS = 15 * 60 * 1000; // 15 dk
+const TURKEY_LOC_TTL_MS = 24 * 60 * 60 * 1000; // 24 saat
 
 let cachedCards = null;
-let cachedLeaderboardGlobal = null;
-let cachedLeaderboardTR = null;
-let cachedClanLeaderboardGlobal = null;
-let cachedClanLeaderboardTR = null;
+let cachedCardsAt = 0;
 let cachedEvents = null;
+let cachedEventsAt = 0;
 let turkeyLocationId = null;
+let turkeyLocationAt = 0;
+
+const leaderboardCache = new Map();
+const playerProfileCache = new Map();
+const clanProfileCache = new Map();
+const clanSearchCache = new Map();
 const arenaDecksCache = new Map();
 
+function getTimedCache(map, key, ttlMs) {
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > ttlMs) {
+    map.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function setTimedCache(map, key, data, maxEntries = 400) {
+  if (!data) return;
+  if (map.has(key)) map.delete(key);
+  map.set(key, { ts: Date.now(), data });
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+function pruneTimedMap(map, ttlMs) {
+  const now = Date.now();
+  for (const [k, entry] of map.entries()) {
+    if (!entry || now - (entry.ts || 0) > ttlMs) {
+      map.delete(k);
+    }
+  }
+}
+
+function normalizeCardSlugKey(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+}
+
 const LOCAL_CARD_BY_SLUG = new Map();
+const LOCAL_CARD_BY_ID = new Map();
 try {
   const catRaw = fs.readFileSync(
     path.join(__dirname, 'src', 'data', 'cardCatalog.js'),
@@ -194,35 +281,99 @@ try {
   );
   const arr = JSON.parse(catRaw.slice(catRaw.indexOf('['), catRaw.lastIndexOf(']') + 1));
   arr.forEach((c) => {
-    const slug = String(c.key || '').replace(/-/g, '_').toLowerCase();
-    LOCAL_CARD_BY_SLUG.set(slug, c);
-    LOCAL_CARD_BY_SLUG.set(slug.replace(/_/g, ''), c);
-  });
-} catch (e) {}
-
-async function fetchHttpsText(targetUrl) {
-  try {
-    const res = await fetch(targetUrl, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+    const slugs = new Set([
+      normalizeCardSlugKey(c.key),
+      normalizeCardSlugKey(c.nameEn),
+      normalizeCardSlugKey(c.key).replace(/_/g, ''),
+      normalizeCardSlugKey(c.nameEn).replace(/_/g, ''),
+    ]);
+    slugs.forEach((s) => {
+      if (s) LOCAL_CARD_BY_SLUG.set(s, c);
     });
-    const html = await res.text();
-    return { status: res.status, html };
-  } catch (e) {
-    return { status: 0, html: '' };
+    if (c.id) LOCAL_CARD_BY_ID.set(Number(c.id), c);
+    if (c.gameId) LOCAL_CARD_BY_ID.set(Number(c.gameId), c);
+  });
+} catch (e) { logServerNonFatal('server', e); }
+
+const META_ENGINE_TTL_MS = 20 * 60 * 1000; // 20 dk
+const META_POOL_SCHEMA_VERSION = 2;
+const META_POOL_VERSION_FILE = path.join(DATA_DIR, 'meta-pool-version.json');
+let cachedMetaEngine = null; // { ts, decks, source, updatedAt, liveBattleCount }
+let metaEngineInFlight = null;
+
+function waitMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchHttpsText(targetUrl, timeoutMs = 10000, maxRetries = 2) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const res = await fetch(targetUrl, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (timer) clearTimeout(timer);
+      if ((res.status === 429 || res.status >= 500) && attempt < maxRetries) {
+        await waitMs(400 * Math.pow(2, attempt) + Math.floor(Math.random() * 150));
+        continue;
+      }
+      const html = await res.text();
+      return { status: res.status, html };
+    } catch (e) {
+      if (timer) clearTimeout(timer);
+      if (attempt < maxRetries) {
+        await waitMs(400 * Math.pow(2, attempt) + Math.floor(Math.random() * 150));
+        continue;
+      }
+      return { status: 0, html: '' };
+    }
   }
+  return { status: 0, html: '' };
 }
 
 // Uygulamadaki Gerçek Canlı Aktif Kullanıcılar (Son 90 sn içinde heartbeat atanlar)
 const ONLINE_WINDOW_MS = 90 * 1000;
 const activePresenceMap = new Map();
 
+function syncUserTrophiesInStore(userId, tag, trophies, clanName) {
+  if (!userId || typeof trophies !== 'number' || !Number.isFinite(trophies)) return;
+  const rounded = Math.max(0, Math.round(trophies));
+  const users = [...readStore('auth_users', USERS_FILE, [])];
+  const idx = users.findIndex((u) => u.userId === userId);
+  if (idx >= 0) {
+    const prev = users[idx];
+    if (prev.trophies !== rounded || (clanName && prev.clanName !== clanName)) {
+      users[idx] = {
+        ...prev,
+        trophies: rounded,
+        ...(clanName ? { clanName } : {}),
+      };
+      writeStore('auth_users', USERS_FILE, users);
+    }
+  }
+  const existingPresence = activePresenceMap.get(userId);
+  if (existingPresence) {
+    activePresenceMap.set(userId, {
+      ...existingPresence,
+      trophies: rounded,
+      ...(clanName ? { clanName } : {}),
+      lastSeenMs: Date.now(),
+    });
+  }
+}
+
 function touchPresence(user) {
   if (!user || !user.userId) return;
+  const tagVerified = Boolean(user.tagVerified || isUserAdmin(user));
   activePresenceMap.set(user.userId, {
     userId: user.userId,
     displayName: user.displayName,
     authType: user.authType,
     tag: user.tag || null,
+    trackedTag: user.trackedTag || user.tag || null,
+    tagVerified,
     trophies: typeof user.trophies === 'number' ? user.trophies : null,
     clanName: user.clanName || null,
     isAdmin: Boolean(user.isAdmin || isUserAdmin(user)),
@@ -240,8 +391,11 @@ function getOnlineUsers() {
         displayName: entry.displayName,
         authType: entry.authType,
         tag: entry.tag,
+        trackedTag: entry.trackedTag || entry.tag || null,
+        tagVerified: Boolean(entry.tagVerified),
         trophies: entry.trophies,
         clanName: entry.clanName,
+        isAdmin: Boolean(entry.isAdmin),
       });
     } else {
       activePresenceMap.delete(uid);
@@ -250,34 +404,35 @@ function getOnlineUsers() {
   return list.sort((a, b) => (b.trophies || 0) - (a.trophies || 0));
 }
 
-// Google Play UGC Politikası için Küfür / Spam / Link Filtresi
-const BLOCKED_WORDS = [
-  'amk', 'aq', 'orospu', 'piç', 'pic', 'siktir', 'yarrak', 'göt', 'fuck', 'shit', 'bitch', 'asshole',
-];
-
-function sanitizeChatText(text, maxLen = 240) {
-  let clean = String(text || '').trim().slice(0, maxLen);
-  clean = clean.replace(/(https?:\/\/\S+|www\.\S+|discord\.gg\/\S+)/gi, '[link]');
-  BLOCKED_WORDS.forEach((w) => {
-    const regex = new RegExp(`\\b${w}\\b`, 'gi');
-    clean = clean.replace(regex, '***');
-  });
-  return clean;
-}
+// Moderation helpers loaded from ./server/utils/moderation
 
 function readJsonFile(filePath, fallback) {
   try {
     if (fs.existsSync(filePath)) {
       return JSON.parse(fs.readFileSync(filePath, 'utf8'));
     }
-  } catch (e) {}
+  } catch (e) { logServerNonFatal('server', e); }
   return fallback;
 }
 
 function writeJsonFile(filePath, data) {
   try {
     fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
-  } catch (e) {}
+  } catch (e) { logServerNonFatal('server', e); }
+}
+
+const storeWriteQueues = new Map();
+
+function enqueueStoreWrite(storeKey, taskFn) {
+  const prev = storeWriteQueues.get(storeKey) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(taskFn)
+    .catch((err) => {
+      console.error(`[STORE_WRITE_ERROR:${storeKey}]`, err?.message || err);
+    });
+  storeWriteQueues.set(storeKey, next);
+  return next;
 }
 
 function readStore(storeKey, filePath, fallback) {
@@ -294,38 +449,96 @@ function readStore(storeKey, filePath, fallback) {
         memoryStoreCache[storeKey] = parsed;
         return parsed;
       }
-    } catch (e) {}
+    } catch (e) { logServerNonFatal('server', e); }
   }
-  const localData = readJsonFile(filePath, fallback);
+  const localData = filePath ? readJsonFile(filePath, fallback) : fallback;
   memoryStoreCache[storeKey] = localData;
   return localData;
 }
 
 function writeStore(storeKey, filePath, data) {
   memoryStoreCache[storeKey] = data;
-  writeJsonFile(filePath, data);
-  if (sqliteDb) {
-    try {
-      sqliteDb
-        .prepare(
-          'INSERT INTO kv_store (store_key, payload) VALUES (?, ?) ON CONFLICT(store_key) DO UPDATE SET payload = excluded.payload'
-        )
-        .run(storeKey, JSON.stringify(data));
-    } catch (e) {}
+  const serialized = JSON.stringify(data);
+  return enqueueStoreWrite(storeKey, async () => {
+    if (filePath) {
+      try {
+        await fs.promises.writeFile(filePath, JSON.stringify(data, null, 2), 'utf8');
+      } catch (e) {
+        console.error(`[FILE_WRITE_ERROR:${storeKey}]`, e?.message || e);
+      }
+    }
+    if (sqliteDb) {
+      try {
+        sqliteDb
+          .prepare(
+            'INSERT INTO kv_store (store_key, payload) VALUES (?, ?) ON CONFLICT(store_key) DO UPDATE SET payload = excluded.payload'
+          )
+          .run(storeKey, serialized);
+      } catch (e) {
+        console.error(`[SQLITE_WRITE_ERROR:${storeKey}]`, e?.message || e);
+      }
+    }
+    if (CLOUD_STORE_ENABLED) {
+      const res = await upstashCommand(['SET', `rh_${storeKey}`, serialized]);
+      if (!res || res.error) {
+        console.error(`[REDIS_WRITE_WARN:${storeKey}]`, res?.error || 'no_response');
+      }
+    }
+  });
+}
+
+const NEWS_SCHEMA_VERSION = 4;
+const NEWS_VERSION_FILE = path.join(DATA_DIR, 'news-version.json');
+
+async function ensureMetaPoolSchemaVersion() {
+  const currentVer = Number(readStore('meta_pool_version', META_POOL_VERSION_FILE, 0) || 0);
+  if (currentVer !== META_POOL_SCHEMA_VERSION) {
+    writeStore('meta_decks_pool', META_POOL_FILE, []);
+    writeStore('meta_seen_battles', META_SEEN_BATTLES_FILE, []);
+    writeStore('meta_pool_version', META_POOL_VERSION_FILE, META_POOL_SCHEMA_VERSION);
+    arenaDecksCache.clear();
+    if (cachedMetaEngine) cachedMetaEngine.ts = 0;
   }
-  if (CLOUD_STORE_ENABLED) {
-    upstashCommand(['SET', `rh_${storeKey}`, JSON.stringify(data)]);
+  const existingPool = readStore('meta_decks_pool', META_POOL_FILE, []);
+  if (!Array.isArray(existingPool) || existingPool.length === 0) {
+    const bundledSeedPath = path.join(__dirname, 'meta-decks-pool.json');
+    const seedList = readJsonFile(bundledSeedPath, []);
+    if (Array.isArray(seedList) && seedList.length > 0) {
+      writeStore('meta_decks_pool', META_POOL_FILE, seedList);
+    }
+  }
+  const currentNewsVer = Number(readStore('news_schema_version', NEWS_VERSION_FILE, 0) || 0);
+  if (currentNewsVer !== NEWS_SCHEMA_VERSION) {
+    const existingNews = readStore('remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS);
+    const cleanedNews = Array.isArray(existingNews)
+      ? existingNews.filter((n) => !String(n?.id || '').startsWith('official-'))
+      : DEFAULT_NEWS_ITEMS;
+    writeStore('remote_news', NEWS_FILE, cleanedNews.length > 0 ? cleanedNews : DEFAULT_NEWS_ITEMS);
+    writeStore('news_schema_version', NEWS_VERSION_FILE, NEWS_SCHEMA_VERSION);
+    global.__cachedLiveNews = null;
+    global.__cachedLiveNewsAt = 0;
   }
 }
 
 async function initCloudStore() {
-  if (!CLOUD_STORE_ENABLED) return;
+  if (!CLOUD_STORE_ENABLED) {
+    await ensureMetaPoolSchemaVersion();
+    return;
+  }
   const entries = [
     ['auth_users', USERS_FILE, []],
     ['auth_sessions', SESSIONS_FILE, {}],
     ['global_chat', GLOBAL_CHAT_FILE, []],
     ['deck_shares', DECK_SHARES_FILE, getDefaultDeckShares()],
     ['support_tickets', SUPPORT_FILE, []],
+    ['admin_reports', ADMIN_REPORTS_FILE, []],
+    ['deck_ratings', DECK_RATINGS_FILE, {}],
+    ['remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS],
+    ['news_schema_version', NEWS_VERSION_FILE, 0],
+    ['meta_decks_pool', META_POOL_FILE, []],
+    ['meta_seen_battles', META_SEEN_BATTLES_FILE, []],
+    ['meta_pool_version', META_POOL_VERSION_FILE, 0],
+    ['telemetry_stats', TELEMETRY_FILE, { tabViews: {}, crashes: [] }],
     ['user_prefs', PREFS_FILE, { lastTag: '#G9YV9GR8R', savedAccounts: [], savedDecks: [] }],
   ];
   for (const [key, filePath, fallback] of entries) {
@@ -334,16 +547,53 @@ async function initCloudStore() {
       try {
         const parsed = JSON.parse(res.result);
         memoryStoreCache[key] = parsed;
-        writeJsonFile(filePath, parsed);
+        if (filePath) writeJsonFile(filePath, parsed);
         continue;
-      } catch (e) {}
+      } catch (e) { logServerNonFatal('server', e); }
     }
-    memoryStoreCache[key] = readJsonFile(filePath, fallback);
+    memoryStoreCache[key] = filePath ? readJsonFile(filePath, fallback) : fallback;
   }
+  await ensureMetaPoolSchemaVersion();
+}
+
+async function loadCloudStoreKey(storeKey, filePath, fallback) {
+  if (memoryStoreCache[storeKey] !== undefined) return memoryStoreCache[storeKey];
+  if (CLOUD_STORE_ENABLED) {
+    const res = await upstashCommand(['GET', `rh_${storeKey}`]);
+    if (res && typeof res.result === 'string') {
+      try {
+        const parsed = JSON.parse(res.result);
+        memoryStoreCache[storeKey] = parsed;
+        return parsed;
+      } catch (e) { logServerNonFatal('server', e); }
+    }
+  }
+  return readStore(storeKey, filePath, fallback);
 }
 
 function hashPin(pin, salt) {
   return crypto.scryptSync(String(pin), String(salt), 64).toString('hex');
+}
+
+function hashPinAsync(pin, salt) {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(String(pin), String(salt), 64, (err, derivedKey) => {
+      if (err) return reject(err);
+      resolve(derivedKey.toString('hex'));
+    });
+  });
+}
+
+async function verifyPinAsync(pin, salt, storedHash) {
+  try {
+    const computedHex = await hashPinAsync(pin, salt);
+    const computed = Buffer.from(computedHex, 'hex');
+    const saved = Buffer.from(String(storedHash || ''), 'hex');
+    if (computed.length !== saved.length) return false;
+    return crypto.timingSafeEqual(computed, saved);
+  } catch (e) {
+    return false;
+  }
 }
 
 function verifyPin(pin, salt, storedHash) {
@@ -357,13 +607,44 @@ function verifyPin(pin, salt, storedHash) {
   }
 }
 
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 gün
+const MAX_ACTIVE_SESSIONS = 25000;
+
+function isSessionExpired(sess, nowMs = Date.now()) {
+  if (!sess) return true;
+  if (typeof sess.expiresAt === 'number') return nowMs > sess.expiresAt;
+  const issued = Date.parse(sess.issuedAt || '');
+  if (!Number.isNaN(issued)) return nowMs - issued > SESSION_TTL_MS;
+  return false;
+}
+
 function createSession(user) {
   const token = crypto.randomBytes(24).toString('hex');
+  const nowMs = Date.now();
   const sessions = { ...readStore('auth_sessions', SESSIONS_FILE, {}) };
-  sessions[token] = { ...user, issuedAt: new Date().toISOString() };
+  // 1) Önce süresi dolmuş oturumları temizle
+  for (const k of Object.keys(sessions)) {
+    if (isSessionExpired(sessions[k], nowMs)) {
+      delete sessions[k];
+    }
+  }
+  sessions[token] = {
+    ...user,
+    issuedAt: new Date(nowMs).toISOString(),
+    lastActiveAt: nowMs,
+    expiresAt: nowMs + SESSION_TTL_MS,
+  };
+  // 2) Tavan sınırı aşılırsa yalnızca en uzun süredir pasif olanları temizle
   const keys = Object.keys(sessions);
-  if (keys.length > 300) {
-    keys.slice(0, keys.length - 300).forEach((k) => delete sessions[k]);
+  if (keys.length > MAX_ACTIVE_SESSIONS) {
+    keys
+      .sort((a, b) => {
+        const ta = sessions[a]?.lastActiveAt || Date.parse(sessions[a]?.issuedAt || '') || 0;
+        const tb = sessions[b]?.lastActiveAt || Date.parse(sessions[b]?.issuedAt || '') || 0;
+        return ta - tb;
+      })
+      .slice(0, keys.length - MAX_ACTIVE_SESSIONS)
+      .forEach((k) => delete sessions[k]);
   }
   writeStore('auth_sessions', SESSIONS_FILE, sessions);
   touchPresence(user);
@@ -384,11 +665,34 @@ function getAuthUserFromRequest(req) {
   const sessions = readStore('auth_sessions', SESSIONS_FILE, {});
   const user = sessions[token];
   if (!user || !user.userId) return null;
+  const nowMs = Date.now();
+  if (isSessionExpired(user, nowMs)) {
+    const cleaned = { ...sessions };
+    delete cleaned[token];
+    writeStore('auth_sessions', SESSIONS_FILE, cleaned);
+    return null;
+  }
   const users = readStore('auth_users', USERS_FILE, []);
   const record = users.find((u) => u.userId === user.userId);
   if (!record || record.banned) return null;
+  if (nowMs - (user.lastActiveAt || 0) > 5 * 60 * 1000) {
+    const updatedSessions = { ...sessions };
+    updatedSessions[token] = {
+      ...user,
+      lastActiveAt: nowMs,
+      expiresAt: nowMs + SESSION_TTL_MS,
+    };
+    writeStore('auth_sessions', SESSIONS_FILE, updatedSessions);
+  }
   const hydrated = {
     ...user,
+    displayName: record.username || user.displayName,
+    tag: record.tag || user.tag || null,
+    trackedTag: record.tag || user.tag || null,
+    tagVerified: Boolean(record.tagVerified || isUserAdmin(record)),
+    trophies: typeof record.trophies === 'number' ? record.trophies : user.trophies,
+    clanName: record.clanName || user.clanName || null,
+    blockedAuthors: Array.isArray(record.blockedAuthors) ? record.blockedAuthors : [],
     isAdmin: isUserAdmin(record),
   };
   touchPresence(hydrated);
@@ -408,6 +712,8 @@ function getDefaultDeckShares() {
         '23. Arenada beni 9000 kupaya çıkaran P.E.K.K.A destesi! Savunmada P.E.K.K.A + Elektro Büyücü ile durdurup Koçbaşı & Haydut ile karşı baskı kurabilirsiniz.',
       avgElixir: '3.9',
       deckIds: [26000004, 26000036, 26000046, 26000050, 26000042, 26000062, 28000008, 28000009],
+      evoIds: [26000004, 26000036],
+      heroIds: [],
       likes: 18,
       createdAt: new Date(Date.now() - 1000 * 60 * 42).toISOString(),
       reports: 0,
@@ -415,7 +721,10 @@ function getDefaultDeckShares() {
   ];
 }
 
-function generateFallbackLeaderboard(region) {
+function generateFallbackLeaderboard(regionOrLoc) {
+  const code = String(
+    typeof regionOrLoc === 'object' ? regionOrLoc?.countryCode || regionOrLoc?.key : regionOrLoc || 'global'
+  ).toUpperCase();
   const trNames = [
     'FurkanArabacı', 'KralOyuncu TR', 'AnadoluAslanı', 'Bozkurt_34', 'EfsaneTürk',
     'YavuzSultan', 'Göktürk_1923', 'Efe_CR', 'KaradenizFırtına', 'AtillaHan',
@@ -424,7 +733,13 @@ function generateFallbackLeaderboard(region) {
     'Mohamed Light', 'Mugi', 'LucasXGamer', 'Morten', 'Surgical Goblin',
     'Ian77', 'Ryley', 'Eragon', 'Viiper', 'PedroTM',
   ];
-  const baseNames = region === 'TR' ? trNames : globalNames;
+  const baseNames = code === 'TR' ? trNames : globalNames;
+  const clanTitle =
+    code === 'TR'
+      ? 'Anadolu Efsaneleri'
+      : code !== 'GLOBAL' && typeof regionOrLoc === 'object' && regionOrLoc?.name
+      ? `${regionOrLoc.name} Legends`
+      : 'Tribe Gaming';
   const items = [];
   for (let i = 1; i <= 100; i++) {
     const base = baseNames[(i - 1) % baseNames.length];
@@ -435,7 +750,7 @@ function generateFallbackLeaderboard(region) {
       eloRating: 3850 - i * 8,
       trophies: 9000,
       clan: {
-        name: region === 'TR' ? 'Anadolu Efsaneleri' : 'Tribe Gaming',
+        name: clanTitle,
         tag: '#2Y8L9Q',
       },
     });
@@ -443,7 +758,13 @@ function generateFallbackLeaderboard(region) {
   return { items };
 }
 
-function generateFallbackClanLeaderboard(region) {
+function generateFallbackClanLeaderboard(regionOrLoc) {
+  const code = String(
+    typeof regionOrLoc === 'object' ? regionOrLoc?.countryCode || regionOrLoc?.key : regionOrLoc || 'global'
+  ).toUpperCase();
+  const locName =
+    (typeof regionOrLoc === 'object' && regionOrLoc?.name) ||
+    (code === 'TR' ? 'Turkey' : 'International');
   const trClans = [
     'Anadolu Efsaneleri', 'Türk Yıldızları', 'Bozkurtlar TR', 'Osmanlı Torunları', 'Ay Yıldız Espor',
     'İstanbul Royals', 'Kızıl Elma TR', 'Ankara Gücü CR', 'İzmir Fırtınası', 'Göktürk Birliği',
@@ -452,7 +773,7 @@ function generateFallbackClanLeaderboard(region) {
     'Tribe Gaming', 'SK Gaming', 'Team Liquid', 'Nova Esports', 'Sandstorm',
     'Lazarus', 'Misfits Gaming', 'Complexity', 'Fnatic CR', 'Cloud9 Royals',
   ];
-  const baseClans = region === 'TR' ? trClans : globalClans;
+  const baseClans = code === 'TR' ? trClans : globalClans;
   const items = [];
   for (let i = 1; i <= 100; i++) {
     const base = baseClans[(i - 1) % baseClans.length];
@@ -463,7 +784,7 @@ function generateFallbackClanLeaderboard(region) {
       clanScore: 98500 - i * 165,
       members: 50 - (i % 4),
       location: {
-        name: region === 'TR' ? 'Turkey' : 'International',
+        name: locName,
       },
     });
   }
@@ -472,11 +793,11 @@ function generateFallbackClanLeaderboard(region) {
 
 function generateFallbackClan(tag, nameOverride) {
   const members = [];
-  for (let i = 1; i <= 50; i++) {
+  for (let i = 1; i <= 25; i++) {
     members.push({
       tag: `#2Y8L9${100 + i}`,
-      name: i === 1 ? 'KralOyuncu TR' : i === 2 ? 'Bozkurt_34' : `Member_${i}`,
-      role: i === 1 ? 'leader' : i <= 5 ? 'coLeader' : i <= 15 ? 'elder' : 'member',
+      name: i === 1 ? 'Clan Leader' : i <= 4 ? `CoLeader_${i}` : `Member_${i}`,
+      role: i === 1 ? 'leader' : i <= 4 ? 'coLeader' : i <= 10 ? 'elder' : 'member',
       expLevel: 65 - Math.floor(i / 3),
       trophies: 9000 - i * 35,
       donations: 1250 - i * 18,
@@ -484,37 +805,85 @@ function generateFallbackClan(tag, nameOverride) {
     });
   }
   return {
+    isFallback: true,
     tag: tag || '#2Y8L9Q',
-    name: nameOverride || 'Anadolu Efsaneleri',
+    name: nameOverride || 'Royale HUB Clan',
     type: 'open',
-    description: 'Active Clan Wars & Ladder Community! Weekly donations and River Race participation required.',
+    description: 'Active Clan Wars & Ladder Community!',
     clanScore: 84620,
     clanWarTrophies: 4280,
     requiredTrophies: 7000,
     donationsPerWeek: 28450,
-    members: 50,
-    location: { name: 'Türkiye' },
+    members: 25,
+    location: { name: 'International' },
     memberList: members,
   };
 }
 
-function readUserPrefs() {
-  return readStore('user_prefs', PREFS_FILE, {
-    lastTag: '#G9YV9GR8R',
+function getUserPrefsStoreKey(userId) {
+  const safe = String(userId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `user_prefs_${safe}`;
+}
+
+function getUserPrefsFilePath(userId) {
+  const safe = String(userId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return path.join(DATA_DIR, `prefs-${safe}.json`);
+}
+
+async function ensureUserPrefsLoaded(userId) {
+  if (!userId || !CLOUD_STORE_ENABLED) return;
+  const storeKey = getUserPrefsStoreKey(userId);
+  await loadCloudStoreKey(storeKey, getUserPrefsFilePath(userId), {
+    lastTag: null,
     savedAccounts: [],
     savedDecks: [],
+    blockedAuthors: [],
   });
 }
 
-function writeUserPrefs(prefs) {
-  const current = readUserPrefs();
-  const merged = { ...current, ...prefs };
-  writeStore('user_prefs', PREFS_FILE, merged);
+function readUserPrefs(userId) {
+  const empty = { lastTag: null, savedAccounts: [], savedDecks: [], blockedAuthors: [] };
+  if (!userId) return empty;
+  return readStore(getUserPrefsStoreKey(userId), getUserPrefsFilePath(userId), empty);
+}
+
+async function writeUserPrefs(userId, prefs) {
+  if (!userId) return { lastTag: null, savedAccounts: [], savedDecks: [], blockedAuthors: [] };
+  await ensureUserPrefsLoaded(userId);
+  const current = readUserPrefs(userId);
+  const patch = {};
+  if (typeof prefs?.lastTag === 'string' && prefs.lastTag.trim().length <= 18) {
+    patch.lastTag = prefs.lastTag.trim().toUpperCase();
+  }
+  if (Array.isArray(prefs?.savedAccounts)) {
+    patch.savedAccounts = prefs.savedAccounts.slice(0, 30);
+  }
+  if (Array.isArray(prefs?.savedDecks)) {
+    patch.savedDecks = prefs.savedDecks.slice(0, 40);
+  }
+  if (Array.isArray(prefs?.blockedAuthors)) {
+    patch.blockedAuthors = Array.from(
+      new Set(prefs.blockedAuthors.map((x) => String(x || '').trim()).filter(Boolean))
+    ).slice(0, 100);
+  }
+  const merged = { ...current, ...patch };
+  writeStore(getUserPrefsStoreKey(userId), getUserPrefsFilePath(userId), merged);
   return merged;
 }
 
-function fetchFromSupercell(endpoint, apiKey) {
+function fetchSupercellOnce(endpoint, apiKey, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (controller) controller.abort();
+      const err = new Error('SUPERCELL_TIMEOUT');
+      err.code = 'ETIMEDOUT';
+      reject(err);
+    }, timeoutMs);
+
     const options = {
       hostname: CR_API_HOST,
       path: `/v1${endpoint}`,
@@ -523,79 +892,1729 @@ function fetchFromSupercell(endpoint, apiKey) {
         Authorization: `Bearer ${apiKey}`,
         Accept: 'application/json',
       },
+      ...(controller ? { signal: controller.signal } : {}),
     };
 
     const req = https.request(options, (res) => {
       let body = '';
       res.on('data', (chunk) => (body += chunk));
       res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        let parsed = null;
         try {
-          resolve({ status: res.statusCode, data: JSON.parse(body) });
+          parsed = JSON.parse(body || '{}');
         } catch (err) {
-          reject(err);
+          if (res.statusCode >= 500 || res.statusCode === 429) {
+            return resolve({
+              status: res.statusCode,
+              data: { error: 'UPSTREAM_ERROR' },
+              retryAfterHeader: res.headers?.['retry-after'],
+            });
+          }
+          return reject(err);
         }
+        resolve({
+          status: res.statusCode,
+          data: parsed,
+          retryAfterHeader: res.headers?.['retry-after'],
+        });
       });
     });
 
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
     req.end();
   });
 }
 
-async function getTurkeyLocationId(apiKey) {
-  if (turkeyLocationId) return turkeyLocationId;
-  try {
-    const locRes = await fetchFromSupercell('/locations', apiKey);
-    if (locRes.status === 200 && Array.isArray(locRes.data?.items)) {
-      const tr = locRes.data.items.find(
-        (l) => l.countryCode === 'TR' || l.name === 'Turkey' || l.name === 'Türkiye'
-      );
-      if (tr) {
-        turkeyLocationId = tr.id;
-        return turkeyLocationId;
+async function fetchFromSupercell(endpoint, apiKey, options = {}) {
+  if (!apiKey) {
+    return {
+      status: 503,
+      data: {
+        error: 'MISSING_API_KEY',
+        message: 'CR_API_KEY sunucuda tanimlanmamis.',
+      },
+    };
+  }
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 10000;
+  const maxRetries = Number.isFinite(options.maxRetries) ? options.maxRetries : 2;
+  let lastError = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetchSupercellOnce(endpoint, apiKey, timeoutMs);
+      const isRetryableStatus = res.status === 429 || (res.status >= 500 && res.status < 600);
+      if (isRetryableStatus && attempt < maxRetries) {
+        const headerSec = parseInt(String(res.retryAfterHeader || ''), 10);
+        const backoffMs =
+          Number.isFinite(headerSec) && headerSec > 0
+            ? Math.min(headerSec * 1000, 3500)
+            : 500 * Math.pow(2, attempt) + Math.floor(Math.random() * 150);
+        await waitMs(backoffMs);
+        continue;
+      }
+      return { status: res.status, data: res.data };
+    } catch (err) {
+      lastError = err;
+      if (attempt < maxRetries) {
+        await waitMs(500 * Math.pow(2, attempt) + Math.floor(Math.random() * 150));
+        continue;
       }
     }
-  } catch (e) {}
-  return 57000239;
+  }
+  throw lastError || new Error('SUPERCELL_FETCH_FAILED');
 }
 
-function readPostBody(req) {
+const CURATED_LOCATIONS_FALLBACK = [
+  { id: 57000249, countryCode: 'US', name: 'United States', isCountry: true },
+  { id: 57000239, countryCode: 'TR', name: 'Turkey', isCountry: true },
+  { id: 57000094, countryCode: 'DE', name: 'Germany', isCountry: true },
+  { id: 57000248, countryCode: 'GB', name: 'United Kingdom', isCountry: true },
+  { id: 57000087, countryCode: 'FR', name: 'France', isCountry: true },
+  { id: 57000079, countryCode: 'ES', name: 'Spain', isCountry: true },
+  { id: 57000038, countryCode: 'BR', name: 'Brazil', isCountry: true },
+  { id: 57000122, countryCode: 'JP', name: 'Japan', isCountry: true },
+  { id: 57000127, countryCode: 'KR', name: 'South Korea', isCountry: true },
+  { id: 57000193, countryCode: 'RU', name: 'Russia', isCountry: true },
+  { id: 57000201, countryCode: 'SA', name: 'Saudi Arabia', isCountry: true },
+  { id: 57000119, countryCode: 'IT', name: 'Italy', isCountry: true },
+  { id: 57000185, countryCode: 'PL', name: 'Poland', isCountry: true },
+  { id: 57000166, countryCode: 'NL', name: 'Netherlands', isCountry: true },
+  { id: 57000155, countryCode: 'MX', name: 'Mexico', isCountry: true },
+  { id: 57000113, countryCode: 'IN', name: 'India', isCountry: true },
+  { id: 57000047, countryCode: 'CA', name: 'Canada', isCountry: true },
+  { id: 57000022, countryCode: 'AU', name: 'Australia', isCountry: true },
+];
+
+let cachedLocationsList = null;
+let cachedLocationsAt = 0;
+
+async function getOfficialLocations(apiKey) {
+  if (cachedLocationsList && Date.now() - cachedLocationsAt < TURKEY_LOC_TTL_MS) {
+    return cachedLocationsList;
+  }
+  try {
+    const locRes = await fetchFromSupercell('/locations?limit=250', apiKey);
+    if (locRes.status === 200 && Array.isArray(locRes.data?.items) && locRes.data.items.length > 0) {
+      const countries = locRes.data.items.filter((l) => l && l.isCountry && l.countryCode);
+      cachedLocationsList = countries.length > 0 ? countries : locRes.data.items;
+      cachedLocationsAt = Date.now();
+      return cachedLocationsList;
+    }
+  } catch (e) { logServerNonFatal('server', e); }
+  return CURATED_LOCATIONS_FALLBACK;
+}
+
+async function resolveLocationParam(urlObj, apiKey) {
+  const rawLocId = String(urlObj.searchParams.get('locationId') || '').trim();
+  const rawRegion = String(urlObj.searchParams.get('region') || '').trim();
+  if ((!rawLocId && !rawRegion) || rawRegion.toLowerCase() === 'global' || rawLocId.toLowerCase() === 'global') {
+    return { key: 'global', locationId: 'global', countryCode: 'global', name: 'Global' };
+  }
+  const locations = await getOfficialLocations(apiKey);
+  if (/^\d+$/.test(rawLocId)) {
+    const numId = Number(rawLocId);
+    const matchById = locations.find((l) => Number(l.id) === numId);
+    return {
+      key: String(numId),
+      locationId: String(numId),
+      countryCode: matchById?.countryCode || String(numId),
+      name: matchById?.name || `Region #${numId}`,
+    };
+  }
+  const upperCode = (rawRegion || rawLocId).toUpperCase();
+  const matched =
+    locations.find((l) => String(l.countryCode || '').toUpperCase() === upperCode) ||
+    CURATED_LOCATIONS_FALLBACK.find((l) => l.countryCode === upperCode);
+  if (matched) {
+    return {
+      key: matched.countryCode || String(matched.id),
+      locationId: String(matched.id),
+      countryCode: matched.countryCode || upperCode,
+      name: matched.name,
+    };
+  }
+  if (upperCode === 'TR') {
+    return { key: 'TR', locationId: '57000239', countryCode: 'TR', name: 'Turkey' };
+  }
+  return { key: 'global', locationId: 'global', countryCode: 'global', name: 'Global' };
+}
+
+async function ensureOfficialCardsCache(apiKey) {
+  if (cachedCards && cachedCards.items?.length > 0 && Date.now() - cachedCardsAt < CARDS_CACHE_TTL_MS) {
+    return cachedCards.items;
+  }
+  if (!apiKey) return cachedCards?.items || [];
+  try {
+    const cardsRes = await fetchFromSupercell('/cards', apiKey);
+    if (cardsRes.status === 200 && Array.isArray(cardsRes.data?.items) && cardsRes.data.items.length > 0) {
+      cachedCards = cardsRes.data;
+      cachedCardsAt = Date.now();
+      return cachedCards.items;
+    }
+  } catch (e) { logServerNonFatal('server', e); }
+  return cachedCards?.items || [];
+}
+
+function readRawPostBody(req, options = {}) {
+  const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : 50000;
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 10000;
   return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 50000) reject(new Error('PAYLOAD_TOO_LARGE'));
-    });
-    req.on('end', () => {
-      try {
-        resolve(JSON.parse(body || '{}'));
-      } catch (e) {
-        reject(e);
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (typeof req.off === 'function') {
+        req.off('data', onData);
+        req.off('end', onEnd);
+        req.off('error', onError);
+        req.off('aborted', onAborted);
+      } else if (typeof req.removeListener === 'function') {
+        req.removeListener('data', onData);
+        req.removeListener('end', onEnd);
+        req.removeListener('error', onError);
+        req.removeListener('aborted', onAborted);
       }
-    });
+    };
+
+    const fail = (err, destroyReq = true) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (destroyReq && typeof req.destroy === 'function') {
+        try {
+          req.destroy();
+        } catch (err) { logServerNonFatal('server', err); }
+      }
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      fail(new Error('BODY_TIMEOUT'), true);
+    }, timeoutMs);
+
+    const onData = (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        return fail(new Error('PAYLOAD_TOO_LARGE'), true);
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+
+    const onError = (err) => fail(err, false);
+    const onAborted = () => fail(new Error('REQUEST_ABORTED'), false);
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
   });
 }
 
-// Basit Bellek İçi Hız Sınırlayıcı (Rate Limiter - Spam & Brute-Force Koruması)
-const rateLimitBuckets = new Map();
-function isRateLimited(req, bucketName, maxRequests = 30, windowMs = 60 * 1000) {
-  const ip = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local')
+async function readPostBody(req, options = {}) {
+  const raw = await readRawPostBody(req, options);
+  return JSON.parse(raw || '{}');
+}
+
+function getRateKeyIdentity(req, user = null) {
+  if (user && user.userId) return `u:${user.userId}`;
+  return String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local')
     .split(',')[0]
     .trim();
+}
+
+const rateLimitBuckets = new Map();
+const MAX_RATE_BUCKET_ENTRIES = 20000;
+
+function pruneRuntimeCaches() {
+  const now = Date.now();
+  for (const [k, entry] of rateLimitBuckets.entries()) {
+    const ttl = entry?.windowMs || 5 * 60 * 1000;
+    if (!entry || now - (entry.windowStart || 0) > ttl) {
+      rateLimitBuckets.delete(k);
+    }
+  }
+  pruneTimedMap(leaderboardCache, LEADERBOARD_CACHE_TTL_MS);
+  pruneTimedMap(playerProfileCache, PLAYER_CACHE_TTL_MS);
+  pruneTimedMap(clanProfileCache, CLAN_CACHE_TTL_MS);
+  pruneTimedMap(clanSearchCache, CLAN_CACHE_TTL_MS);
+  pruneTimedMap(arenaDecksCache, ARENA_DECKS_TTL_MS);
+  for (const [uid, p] of activePresenceMap.entries()) {
+    if (!p || now - (p.lastSeenMs || 0) > ONLINE_WINDOW_MS * 4) {
+      activePresenceMap.delete(uid);
+    }
+  }
+}
+
+const cacheCleanupInterval = setInterval(pruneRuntimeCaches, 5 * 60 * 1000);
+if (typeof cacheCleanupInterval.unref === 'function') {
+  cacheCleanupInterval.unref();
+}
+
+function isRateLimited(req, bucketName, maxRequests = 30, windowMs = 60 * 1000, user = null) {
+  const ip = getRateKeyIdentity(req, user);
   const key = `${bucketName}:${ip}`;
   const now = Date.now();
   const entry = rateLimitBuckets.get(key);
   if (!entry || now - entry.windowStart > windowMs) {
-    rateLimitBuckets.set(key, { count: 1, windowStart: now });
+    if (rateLimitBuckets.size >= MAX_RATE_BUCKET_ENTRIES) {
+      pruneRuntimeCaches();
+      if (rateLimitBuckets.size >= MAX_RATE_BUCKET_ENTRIES) {
+        const oldestKey = rateLimitBuckets.keys().next().value;
+        if (oldestKey !== undefined) rateLimitBuckets.delete(oldestKey);
+      }
+    }
+    rateLimitBuckets.set(key, { count: 1, windowStart: now, windowMs });
     return false;
   }
   entry.count += 1;
+  entry.windowMs = windowMs;
   if (entry.count > maxRequests) return true;
   return false;
 }
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function deleteUserAccountAndData(userId) {
+  const allUsers = readStore('auth_users', USERS_FILE, []);
+  const targetUser = allUsers.find((u) => u.userId === userId);
+  const targetTagUpper = targetUser?.tag ? String(targetUser.tag).trim().toUpperCase() : null;
+  const users = allUsers.filter((u) => u.userId !== userId);
+  writeStore('auth_users', USERS_FILE, users);
+
+  const sessions = { ...readStore('auth_sessions', SESSIONS_FILE, {}) };
+  Object.keys(sessions).forEach((tok) => {
+    if (sessions[tok]?.userId === userId) {
+      delete sessions[tok];
+    }
+  });
+  writeStore('auth_sessions', SESSIONS_FILE, sessions);
+  activePresenceMap.delete(userId);
+
+  const chatList = readStore('global_chat', GLOBAL_CHAT_FILE, []).filter(
+    (m) => m.userId !== userId
+  );
+  writeStore('global_chat', GLOBAL_CHAT_FILE, chatList);
+
+  const shareList = readStore('deck_shares', DECK_SHARES_FILE, getDefaultDeckShares()).filter(
+    (d) => d.userId !== userId
+  );
+  writeStore('deck_shares', DECK_SHARES_FILE, shareList);
+
+  const prefsKey = getUserPrefsStoreKey(userId);
+  writeStore(prefsKey, getUserPrefsFilePath(userId), {
+    lastTag: null,
+    savedAccounts: [],
+    savedDecks: [],
+    blockedAuthors: [],
+  });
+
+  const ratings = { ...readStore('deck_ratings', DECK_RATINGS_FILE, {}) };
+  let ratingsChanged = false;
+  Object.keys(ratings).forEach((deckId) => {
+    const rec = ratings[deckId];
+    if (rec?.votes && Object.prototype.hasOwnProperty.call(rec.votes, userId)) {
+      const nextVotes = { ...rec.votes };
+      delete nextVotes[userId];
+      if (Object.keys(nextVotes).length === 0) {
+        delete ratings[deckId];
+      } else {
+        ratings[deckId] = { ...rec, votes: nextVotes };
+      }
+      ratingsChanged = true;
+    }
+  });
+  if (ratingsChanged) {
+    writeStore('deck_ratings', DECK_RATINGS_FILE, ratings);
+  }
+
+  const tickets = [...readStore('support_tickets', SUPPORT_FILE, [])];
+  let ticketsChanged = false;
+  const cleanedTickets = tickets.map((t) => {
+    if (t && t.userId === userId) {
+      ticketsChanged = true;
+      return {
+        ...t,
+        userId: null,
+        userName: '',
+        userTag: null,
+        contact: '',
+      };
+    }
+    return t;
+  });
+  if (ticketsChanged) {
+    writeStore('support_tickets', SUPPORT_FILE, cleanedTickets);
+  }
+
+  const reports = [...readStore('admin_reports', ADMIN_REPORTS_FILE, [])];
+  let reportsChanged = false;
+  const cleanedReports = reports.map((r) => {
+    if (!r) return r;
+    const isReporter = r.reportedByUserId === userId;
+    const isTarget =
+      (targetTagUpper && String(r.targetAuthorTag || '').trim().toUpperCase() === targetTagUpper) ||
+      (r.targetUserId && r.targetUserId === userId);
+    if (!isReporter && !isTarget) return r;
+    reportsChanged = true;
+    return {
+      ...r,
+      ...(isReporter ? { reportedByUserId: null, reportedByName: '[Silinen Hesap]', reportedByTag: null } : {}),
+      ...(isTarget ? { targetUserId: null, targetAuthor: '[Silinen Hesap]', targetAuthorTag: null } : {}),
+    };
+  });
+  if (reportsChanged) {
+    writeStore('admin_reports', ADMIN_REPORTS_FILE, cleanedReports);
+  }
+
+  await Promise.all([
+    enqueueStoreWrite('auth_users', async () => {}),
+    enqueueStoreWrite('auth_sessions', async () => {}),
+    enqueueStoreWrite('global_chat', async () => {}),
+    enqueueStoreWrite('deck_shares', async () => {}),
+    enqueueStoreWrite(prefsKey, async () => {}),
+    enqueueStoreWrite('deck_ratings', async () => {}),
+    enqueueStoreWrite('support_tickets', async () => {}),
+    enqueueStoreWrite('admin_reports', async () => {}),
+  ]);
+}
+
+function renderDeleteAccountHtml(statusMsg = '', isError = false) {
+  const safeStatus = escapeHtml(statusMsg);
+  const banner = safeStatus
+    ? `<div style="margin-bottom:16px;padding:12px 14px;border-radius:10px;border:1px solid ${
+        isError ? '#F43F5E' : '#4ADE80'
+      };background:${isError ? 'rgba(244,63,94,0.12)' : 'rgba(74,222,128,0.12)'};color:${
+        isError ? '#FDA4AF' : '#86EFAC'
+      };font-weight:700;">${safeStatus}</div>`
+    : '';
+  return `<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Royale HUB — Hesap Silme / Delete Account</title>
+  <style>
+    body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#0B0F19;color:#E2E8F0;margin:0;padding:24px 16px;line-height:1.6}
+    .card{max-width:520px;margin:24px auto;background:#151C2C;border:1px solid rgba(255,184,0,0.3);border-radius:16px;padding:26px}
+    h1{color:#FFB800;font-size:21px;margin-top:0}
+    label{display:block;font-size:13px;font-weight:700;color:#CBD5E1;margin:12px 0 6px}
+    input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;border:1px solid #334155;background:#0B1120;color:#F8FAFC;font-size:14px}
+    button{width:100%;margin-top:18px;padding:12px;border-radius:10px;border:0;background:#E11D48;color:#fff;font-size:14px;font-weight:800;cursor:pointer}
+    p{font-size:13.5px;color:#94A3B8}
+    a{color:#38BDF8}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Royale HUB — Hesap ve Veri Silme / Delete Account</h1>
+    <p>🇹🇷 E-posta ve şifrenizle doğrulama yaparak hesabınızı, aktif oturumlarınızı, sohbet mesajlarınızı ve paylaştığınız desteleri kalıcı olarak silebilirsiniz.</p>
+    <p>🇬🇧 Verify with your registered email and password to permanently delete your account, active sessions, chat messages, and shared decks.</p>
+    ${banner}
+    <form method="POST" action="/delete-account">
+      <label for="email">E-posta / Email</label>
+      <input id="email" name="email" type="email" required placeholder="ornek@email.com" />
+      <label for="password">Şifre / Password</label>
+      <input id="password" name="password" type="password" required minlength="6" />
+      <button type="submit">Hesabımı Kalıcı Olarak Sil / Delete Account Permanently</button>
+    </form>
+    <p style="margin-top:18px"><a href="/privacy">← Gizlilik Politikası / Privacy Policy</a></p>
+  </div>
+</body>
+</html>`;
+}
+
+const ALLOWED_ORIGINS = String(process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+function resolveAllowedCorsOrigin(req) {
+  const rawOrigin = String(req.headers.origin || '').trim();
+  if (!rawOrigin) return { hasOrigin: false, allowedOrigin: null };
+  const cleanOrigin = rawOrigin.replace(/\/+$/, '');
+
+  if (ALLOWED_ORIGINS.includes('*') || ALLOWED_ORIGINS.includes(cleanOrigin)) {
+    return { hasOrigin: true, allowedOrigin: cleanOrigin };
+  }
+  const reqHost = String(req.headers.host || '').trim();
+  if (
+    reqHost &&
+    (cleanOrigin === `https://${reqHost}` || cleanOrigin === `http://${reqHost}`)
+  ) {
+    return { hasOrigin: true, allowedOrigin: cleanOrigin };
+  }
+  const isProd = process.env.NODE_ENV === 'production';
+  if (
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(cleanOrigin) ||
+    /^capacitor:\/\/localhost$/i.test(cleanOrigin)
+  ) {
+    if (!isProd || ALLOWED_ORIGINS.length === 0) {
+      return { hasOrigin: true, allowedOrigin: cleanOrigin };
+    }
+  }
+  if (!isProd && /^https?:\/\/(192\.168|10\.|172\.(1[6-9]|2\d|3[01]))\.\d+\.\d+(:\d+)?$/i.test(cleanOrigin)) {
+    return { hasOrigin: true, allowedOrigin: cleanOrigin };
+  }
+  return { hasOrigin: true, allowedOrigin: null };
+}
+
+function getArenaNumberByTrophiesServer(trophies) {
+  const t = Number(trophies) || 0;
+  if (t < 300) return 1;
+  if (t < 600) return 2;
+  if (t < 1000) return 3;
+  if (t < 1300) return 4;
+  if (t < 1600) return 5;
+  if (t < 2000) return 6;
+  if (t < 2300) return 7;
+  if (t < 2600) return 8;
+  if (t < 3000) return 9;
+  if (t < 3400) return 10;
+  if (t < 3800) return 11;
+  if (t < 4200) return 12;
+  if (t < 4600) return 13;
+  if (t < 5000) return 14;
+  if (t < 5500) return 15;
+  if (t < 6000) return 16;
+  if (t < 6500) return 17;
+  if (t < 7000) return 18;
+  if (t < 7500) return 19;
+  if (t < 8000) return 20;
+  if (t < 8500) return 21;
+  if (t < 9000) return 22;
+  if (t < 9500) return 23;
+  if (t < 10000) return 24;
+  if (t < 10500) return 25;
+  if (t < 11000) return 26;
+  if (t < 11500) return 27;
+  if (t < 12000) return 28;
+  if (t < 12500) return 29;
+  if (t < 13000) return 30;
+  if (t < 13500) return 31;
+  return 32;
+}
+
+function getOfficialCardIndexes() {
+  const byId = new Map();
+  const bySlug = new Map();
+  const arr = Array.isArray(cachedCards) ? cachedCards : (cachedCards?.items || []);
+  arr.forEach((c) => {
+    if (!c) return;
+    if (c.id) byId.set(Number(c.id), c);
+    const slug = normalizeCardSlugKey(c.name);
+    if (slug) {
+      bySlug.set(slug, c);
+      bySlug.set(slug.replace(/_/g, ''), c);
+    }
+  });
+  return { byId, bySlug };
+}
+
+function buildRichDeckCard({ id = null, slug = '', nameEn = '', nameTr = '', elixir = 3, rarity = 'common', evo = false, hero = false, scCard = null }, indexes = null) {
+  const idx = indexes || getOfficialCardIndexes();
+  const cleanSlug = normalizeCardSlugKey(slug || nameEn);
+  const compactSlug = cleanSlug.replace(/_/g, '');
+  const sc =
+    scCard ||
+    (id ? idx.byId.get(Number(id)) : null) ||
+    (cleanSlug ? idx.bySlug.get(cleanSlug) || idx.bySlug.get(compactSlug) : null);
+  const lc =
+    (id ? LOCAL_CARD_BY_ID.get(Number(id)) : null) ||
+    (cleanSlug ? LOCAL_CARD_BY_SLUG.get(cleanSlug) || LOCAL_CARD_BY_SLUG.get(compactSlug) : null);
+
+  const evoIcon = sc?.iconUrls?.evolutionMedium || null;
+  const heroIcon = sc?.iconUrls?.heroMedium || null;
+  const baseIcon = sc?.iconUrls?.medium || null;
+
+  const canEvo = sc
+    ? ((Number(sc.maxEvolutionLevel || 0) & 1) !== 0) || Boolean(evoIcon)
+    : Boolean(lc?.evo);
+  const canHero = sc
+    ? ((Number(sc.maxEvolutionLevel || 0) & 2) !== 0) || Boolean(heroIcon)
+    : Boolean(lc?.hero);
+
+  const finalEvo = Boolean(evo && (sc ? canEvo : true));
+  const finalHero = Boolean(!finalEvo && hero && (sc ? canHero : true));
+
+  return {
+    id: sc?.id || lc?.id || id || 26000000,
+    key: lc?.key || cleanSlug.replace(/_/g, '-') || 'knight',
+    name: lc?.name || nameTr || sc?.name || nameEn || 'Card',
+    nameEn: sc?.name || lc?.nameEn || nameEn || nameTr || 'Card',
+    elixir: sc?.elixirCost || lc?.elixir || elixir || 3,
+    rarity: sc?.rarity || lc?.rarity || rarity || 'common',
+    evo: finalEvo,
+    hero: finalHero,
+    iconUrls: sc?.iconUrls || undefined,
+    iconUrl: (finalEvo ? evoIcon : finalHero ? heroIcon : baseIcon) || baseIcon || null,
+    evoIconUrl: evoIcon || null,
+    heroIconUrl: heroIcon || null,
+  };
+}
+
+const {
+  CARD_UNLOCK_ARENA: SERVER_CARD_UNLOCK_ARENA_BY_KEY,
+  getCardUnlockArena: getCardUnlockArenaServer,
+  getArenaRuleSet: getArenaRuleSetServer,
+  isDeckLegalForArena: isDeckLegalForArenaServer,
+  enforceArenaDeckSlots: enforceArenaDeckSlotsServer,
+} = require('./src/data/arenaRules');
+
+function getDeckMaxUnlockArenaServer(cards = []) {
+  if (!Array.isArray(cards) || cards.length === 0) return 0;
+  return Math.max(0, ...cards.map((c) => getCardUnlockArenaServer(c)));
+}
+
+function buildBilingualDeckTitle(cards) {
+  const namesEn = new Set(cards.map((c) => String(c.nameEn || '').toLowerCase()));
+  const evoCard = cards.find((c) => c.evo);
+  const evoEnName = String(evoCard?.nameEn || '').trim();
+  const evoTrName = String(evoCard?.name || evoEnName).trim();
+
+  const applyEvoPrefix = (baseTitle, evoName, prefixWord) => {
+    const cleanBase = String(baseTitle || '').trim();
+    if (!evoName) return cleanBase;
+    if (cleanBase.toLowerCase().includes(evoName.toLowerCase())) {
+      return cleanBase.toLowerCase().startsWith(prefixWord.toLowerCase())
+        ? cleanBase
+        : `${prefixWord} ${cleanBase}`;
+    }
+    return `${prefixWord} ${evoName} ${cleanBase}`.trim();
+  };
+
+  const patterns = [
+    [['hog rider', 'ice golem', 'musketeer'], 'Classic 2.6 Hog Cycle', 'Klasik 2.6 Domuz Binicisi Döngüsü'],
+    [['goblin barrel', 'princess'], 'Log Bait Control', 'Prenses & Fıçı Log Bait'],
+    [['p.e.k.k.a', 'battle ram'], 'PEKKA Bridge Spam', 'P.E.K.K.A Köprü Spam'],
+    [['lava hound', 'balloon'], 'LavaLoon Control', 'Lav Tazısı & Balon'],
+    [['lumberjack', 'balloon'], 'LumberLoon Push', 'Oduncu & Balon Baskısı'],
+    [['graveyard', 'poison'], 'Splashyard Control', 'Mezarlık & Alan Hasarı'],
+    [['royal giant', 'fisherman'], 'Royal Giant Fisherman', 'Kraliyet Devi & Balıkçı'],
+    [['electro giant', 'bowler'], 'Electro Giant Bowler', 'Elektro Dev & Atıcı'],
+    [['mortar', 'skeleton barrel'], 'Mortar Skeleton Bait', 'Havan & İskelet Fıçısı Bait'],
+    [['x-bow'], 'X-Bow Siege Cycle', 'X-Yayı Kuşatma Döngüsü'],
+    [['golem', 'night witch'], 'Golem Beatdown', 'Golem Ağır Saldırı'],
+    [['royal recruits', 'royal hogs'], 'Recruits Royal Hogs', 'Muhafızlar & Kraliyet Domuzları'],
+    [['goblin drill'], 'Goblin Drill Cycle', 'Goblin Köstebeği Döngüsü'],
+    [['miner', 'poison'], 'Miner Poison Control', 'Madenci & Zehir Kontrol'],
+    [['mega knight', 'ram rider'], 'Mega Knight Bridge Spam', 'Mega Şövalye Köprü Spam'],
+    [['mega knight', 'hog rider'], 'Mega Knight Hog Pressure', 'Mega Şövalye & Domuz Baskısı'],
+  ];
+
+  const dedupeEvoTitle = (rawTitle, evoName, prefixWord) => {
+    let out = String(rawTitle || '').trim();
+    if (!evoName) return out;
+    const esc = evoName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const dblPrefixRe = new RegExp(`(${prefixWord}\\s+${esc})\\s+${esc}\\b`, 'gi');
+    out = out.replace(dblPrefixRe, '$1');
+    const occurrences = out.match(new RegExp(esc, 'gi'));
+    if (occurrences && occurrences.length > 1) {
+      let seenFirst = false;
+      out = out
+        .replace(new RegExp(`\\s*&\\s*${esc}\\b|\\b${esc}\\b`, 'gi'), (m) => {
+          if (!seenFirst) {
+            seenFirst = true;
+            return m;
+          }
+          return '';
+        })
+        .replace(/\s*&\s*$/, '')
+        .replace(/^\s*&\s*/, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+    }
+    return out;
+  };
+
+  for (const [keys, enTitle, trTitle] of patterns) {
+    if (keys.every((k) => namesEn.has(k))) {
+      return {
+        title: dedupeEvoTitle(applyEvoPrefix(trTitle, evoTrName, 'Evrimli'), evoTrName, 'Evrimli'),
+        titleEn: dedupeEvoTitle(applyEvoPrefix(enTitle, evoEnName, 'Evo'), evoEnName, 'Evo'),
+      };
+    }
+  }
+
+  const sameCard = (a, b) => {
+    if (!a || !b) return false;
+    if (a.id && b.id && Number(a.id) === Number(b.id)) return true;
+    const slugA = normalizeCardSlugKey(a.nameEn || a.key || a.name);
+    const slugB = normalizeCardSlugKey(b.nameEn || b.key || b.name);
+    if (slugA && slugB && slugA === slugB) return true;
+    const na = String(a.nameEn || a.name || '').trim().toLowerCase();
+    const nb = String(b.nameEn || b.name || '').trim().toLowerCase();
+    const ta = String(a.name || '').trim().toLowerCase();
+    const tb = String(b.name || '').trim().toLowerCase();
+    return Boolean((na && nb && na === nb) || (ta && tb && ta === tb));
+  };
+  const anchor =
+    cards.find((c) => !sameCard(c, evoCard) && (c.elixir || 3) >= 4) ||
+    cards.find((c) => !sameCard(c, evoCard)) ||
+    cards[0];
+  const support =
+    cards.find((c) => !sameCard(c, anchor) && !sameCard(c, evoCard) && c.evo) ||
+    cards.find((c) => !sameCard(c, anchor) && !sameCard(c, evoCard)) ||
+    cards.find((c) => !sameCard(c, anchor)) ||
+    cards[1];
+
+  const enParts = [];
+  if (evoEnName) enParts.push(`Evo ${evoEnName}`);
+  if (anchor?.nameEn && !sameCard(anchor, evoCard)) enParts.push(anchor.nameEn);
+  const enLeft = enParts.join(' ').trim() || 'Meta';
+  const enRight =
+    support?.nameEn && !sameCard(support, anchor) && !sameCard(support, evoCard)
+      ? support.nameEn
+      : 'Control';
+
+  const trParts = [];
+  if (evoTrName) trParts.push(`Evrimli ${evoTrName}`);
+  if (anchor?.name && !sameCard(anchor, evoCard)) trParts.push(anchor.name);
+  const trLeft = trParts.join(' ').trim() || 'Meta';
+  const trRight =
+    support?.name && !sameCard(support, anchor) && !sameCard(support, evoCard)
+      ? support.name
+      : 'Kontrol';
+
+  return {
+    title: dedupeEvoTitle(`${trLeft} & ${trRight}`.trim(), evoTrName, 'Evrimli'),
+    titleEn: dedupeEvoTitle(`${enLeft} & ${enRight}`.trim(), evoEnName, 'Evo'),
+  };
+}
+
+const ARENA_FALLBACK_PRESETS = [
+  // Arena 0: Eğitim Kampı (yalnızca 8 başlangıç kartı)
+  { minArena: 0, maxArena: 0, title: 'Kraliyet Başlangıç Dev & Silahşör', titleEn: 'Royal Starter Giant & Musketeer', winRate: 58.4, matches: '14.2k', slugs: ['giant', 'musketeer', 'knight', 'archers', 'mini_pekka', 'minions', 'fireball', 'arrows'] },
+  // Arena 1: Goblin Stadyumu (Arena 0+1)
+  { minArena: 1, maxArena: 2, title: 'Goblin Kafesi & Dev Kontrol', titleEn: 'Goblin Cage & Giant Control', winRate: 60.4, matches: '18.5k', slugs: ['giant', 'goblin_cage', 'goblins', 'spear_goblins', 'musketeer', 'mini_pekka', 'fireball', 'arrows'] },
+  { minArena: 1, maxArena: 2, title: 'Goblin Kulübesi & Mini P.E.K.K.A Baskı', titleEn: 'Goblin Hut & Mini P.E.K.K.A Push', winRate: 57.6, matches: '13.2k', slugs: ['goblin_hut', 'mini_pekka', 'giant', 'spear_goblins', 'archers', 'minions', 'arrows', 'fireball'] },
+  { minArena: 1, maxArena: 2, title: 'Hızlı Goblin & Şövalye Dengesi', titleEn: 'Fast Goblin & Knight Balance', winRate: 56.9, matches: '11.8k', slugs: ['knight', 'goblins', 'spear_goblins', 'goblin_cage', 'musketeer', 'archers', 'fireball', 'arrows'] },
+  // Arena 2: Kemik Çukuru (Arena 0..2)
+  { minArena: 2, maxArena: 3, title: 'Valkür & Dev Bombacı Kontrol', titleEn: 'Valkyrie Giant Bomber Control', winRate: 61.2, matches: '19.8k', slugs: ['giant', 'valkyrie', 'bomber', 'skeletons', 'tombstone', 'musketeer', 'fireball', 'arrows'] },
+  { minArena: 2, maxArena: 3, title: 'Bombacı & Mezar Taşı Savunma', titleEn: 'Bomber & Tombstone Defense', winRate: 58.5, matches: '14.1k', slugs: ['bomber', 'tombstone', 'mini_pekka', 'valkyrie', 'archers', 'minions', 'fireball', 'arrows'] },
+  { minArena: 2, maxArena: 3, title: 'Hızlı İskelet & Şövalye Döngüsü', titleEn: 'Fast Skeletons & Knight Cycle', winRate: 57.3, matches: '12.4k', slugs: ['skeletons', 'knight', 'valkyrie', 'musketeer', 'goblin_cage', 'spear_goblins', 'fireball', 'arrows'] },
+  // Arena 3: Barbar Çanağı (Arena 0..3, max 1 Evo)
+  { minArena: 3, maxArena: 4, title: 'Evrimli Koçbaşı & Barbarlar Baskısı', titleEn: 'Evo Battle Ram & Barbarians Push', winRate: 59.4, matches: '15.2k', evoSlugs: ['battle_ram'], slugs: ['battle_ram', 'barbarians', 'valkyrie', 'musketeer', 'mega_minion', 'cannon', 'fireball', 'arrows'] },
+  { minArena: 3, maxArena: 4, title: 'Top & Mega Minyon Dev Kontrol', titleEn: 'Cannon & Mega Minion Giant Control', winRate: 58.8, matches: '13.9k', evoSlugs: ['knight'], slugs: ['knight', 'giant', 'cannon', 'mega_minion', 'bomber', 'musketeer', 'fireball', 'arrows'] },
+  { minArena: 3, maxArena: 4, title: 'Evrimli Valkür & Koçbaşı Hücumu', titleEn: 'Evo Valkyrie & Battle Ram Attack', winRate: 60.1, matches: '16.0k', evoSlugs: ['valkyrie'], slugs: ['valkyrie', 'battle_ram', 'mini_pekka', 'mega_minion', 'tombstone', 'archers', 'fireball', 'arrows'] },
+  // Arena 4: Büyü Vadisi (Arena 0..4, max 1 Evo)
+  { minArena: 4, maxArena: 5, title: 'Evrimli Büyücü & Dev Cehennem Kulesi', titleEn: 'Evo Wizard & Giant Inferno Control', winRate: 60.2, matches: '17.4k', evoSlugs: ['wizard'], slugs: ['wizard', 'giant', 'inferno_tower', 'mega_minion', 'valkyrie', 'electro_spirit', 'fireball', 'arrows'] },
+  { minArena: 4, maxArena: 5, title: 'İskelet Ejderhalar & Koçbaşı Baskı', titleEn: 'Skeleton Dragons & Battle Ram Push', winRate: 58.9, matches: '14.6k', evoSlugs: ['battle_ram'], slugs: ['battle_ram', 'skeleton_dragons', 'bomb_tower', 'fire_spirit', 'mini_pekka', 'musketeer', 'fireball', 'arrows'] },
+  { minArena: 4, maxArena: 5, title: 'Bomba Kulesi & Valkür Büyü Kontrol', titleEn: 'Bomb Tower & Valkyrie Spell Control', winRate: 57.8, matches: '12.9k', evoSlugs: ['valkyrie'], slugs: ['valkyrie', 'bomb_tower', 'wizard', 'electro_spirit', 'mega_minion', 'giant', 'fireball', 'arrows'] },
+  // Arena 5: İnşaatçının Atölyesi (Arena 0..5, Sıradan/Ender, max 1 Evo + 1 Hero)
+  { minArena: 5, maxArena: 6, title: 'Evrimli Havan & Domuz Binicisi Baskı', titleEn: 'Evo Mortar & Hog Rider Pressure', winRate: 59.7, matches: '18.2k', evoSlugs: ['mortar'], slugs: ['mortar', 'hog_rider', 'musketeer', 'valkyrie', 'bats', 'skeletons', 'fireball', 'zap'] },
+  { minArena: 5, maxArena: 6, title: 'Uçan Makine & Domuz Binicisi Döngü', titleEn: 'Flying Machine & Hog Rider Cycle', winRate: 58.6, matches: '15.8k', evoSlugs: ['skeletons'], slugs: ['skeletons', 'hog_rider', 'flying_machine', 'cannon', 'knight', 'bats', 'fireball', 'zap'] },
+  { minArena: 5, maxArena: 6, title: 'Roket & Cehennem Kulesi Savunma', titleEn: 'Rocket & Inferno Tower Control', winRate: 57.9, matches: '14.0k', evoSlugs: ['knight'], slugs: ['knight', 'hog_rider', 'inferno_tower', 'rocket', 'mega_minion', 'electro_spirit', 'goblin_cage', 'zap'] },
+  // Arena 6: P.E.K.K.A'nın Oyun Evi (Destansı açılır, Efsanevi/Şampiyon yok)
+  { minArena: 6, maxArena: 8, title: 'Evrimli P.E.K.K.A & Goblin Fıçısı Çift Tehdit', titleEn: 'Evo P.E.K.K.A & Goblin Barrel Dual Threat', winRate: 60.1, matches: '21.4k', evoSlugs: ['pekka'], slugs: ['pekka', 'goblin_barrel', 'baby_dragon', 'wizard', 'skeleton_army', 'bats', 'fireball', 'zap'] },
+  { minArena: 6, maxArena: 8, title: 'Evrimli Cadı & Dev Mezar Kontrol', titleEn: 'Evo Witch & Giant Graveyard Style', winRate: 59.2, matches: '18.9k', evoSlugs: ['witch'], slugs: ['witch', 'giant', 'guards', 'mini_pekka', 'mega_minion', 'tombstone', 'fireball', 'zap'] },
+  { minArena: 6, maxArena: 8, title: 'Goblin Fıçısı & İskelet Ordusu Tuzak', titleEn: 'Goblin Barrel & Skeleton Army Bait', winRate: 58.7, matches: '17.3k', evoSlugs: ['valkyrie'], slugs: ['valkyrie', 'goblin_barrel', 'skeleton_army', 'inferno_tower', 'baby_dragon', 'bats', 'rocket', 'zap'] },
+  // Arena 7: Kraliyet Arenası (Efsanevi/Şampiyon yok)
+  { minArena: 7, maxArena: 9, title: 'Evrimli Kraliyet Devi & Kara Prens', titleEn: 'Evo Royal Giant & Dark Prince', winRate: 59.5, matches: '19.6k', evoSlugs: ['royal_giant'], slugs: ['royal_giant', 'dark_prince', 'baby_dragon', 'mega_minion', 'guards', 'tombstone', 'fireball', 'zap'] },
+  { minArena: 7, maxArena: 9, title: 'Kraliyet Domuzları & Muhafızlar Bölünmüş', titleEn: 'Royal Hogs & Recruits Split Lane', winRate: 60.3, matches: '20.1k', evoSlugs: ['royal_recruits'], slugs: ['royal_recruits', 'royal_hogs', 'flying_machine', 'goblin_cage', 'bats', 'arrows', 'fireball', 'zap'] },
+  { minArena: 7, maxArena: 9, title: 'Prens & Balon Hava Baskısı', titleEn: 'Prince & Balloon Air Pressure', winRate: 58.4, matches: '16.5k', evoSlugs: ['bats'], slugs: ['bats', 'prince', 'balloon', 'baby_dragon', 'valkyrie', 'cannon', 'fireball', 'zap'] },
+  // Arena 8: Donmuş Zirve (Efsanevi/Şampiyon yok)
+  { minArena: 8, maxArena: 10, title: 'Buz Golemi & Domuz Binicisi 2.6 Temel', titleEn: 'Ice Golem & Hog Rider Core', winRate: 58.9, matches: '22.0k', evoSlugs: ['ice_spirit'], slugs: ['ice_spirit', 'hog_rider', 'musketeer', 'ice_golem', 'skeletons', 'cannon', 'fireball', 'zap'] },
+  { minArena: 8, maxArena: 10, title: 'Dev İskelet & Balon Yıldırım', titleEn: 'Giant Skeleton & Balloon Lightning', winRate: 59.1, matches: '17.8k', evoSlugs: ['bats'], slugs: ['bats', 'giant_skeleton', 'balloon', 'baby_dragon', 'guards', 'tombstone', 'lightning', 'arrows'] },
+  { minArena: 8, maxArena: 10, title: 'Şifacı & Koçbaşı Çift Şerit', titleEn: 'Battle Healer & Battle Ram Push', winRate: 57.6, matches: '14.9k', evoSlugs: ['battle_ram'], slugs: ['battle_ram', 'battle_healer', 'dark_prince', 'baby_dragon', 'mega_minion', 'freeze', 'giant_snowball', 'fireball'] },
+  // Arena 9: Orman Arenası (Efsanevi/Şampiyon yok)
+  { minArena: 9, maxArena: 10, title: 'Evrimli Havan & İskelet Fıçısı', titleEn: 'Evo Mortar & Skeleton Barrel', winRate: 60.5, matches: '21.2k', evoSlugs: ['mortar'], slugs: ['mortar', 'skeleton_barrel', 'dart_goblin', 'goblin_gang', 'valkyrie', 'bats', 'fireball', 'barbarian_barrel'] },
+  { minArena: 9, maxArena: 10, title: 'Goblin Devi & Kara Prens Zehir', titleEn: 'Goblin Giant & Dark Prince Poison', winRate: 59.3, matches: '18.4k', evoSlugs: ['zap'], slugs: ['zap', 'goblin_giant', 'dark_prince', 'prince', 'mega_minion', 'goblin_gang', 'poison', 'barbarian_barrel'] },
+  { minArena: 9, maxArena: 10, title: 'Dart Goblin & Goblin Fıçısı Çift Tuzak', titleEn: 'Dart Goblin & Goblin Barrel Bait', winRate: 58.7, matches: '19.0k', evoSlugs: ['knight'], slugs: ['knight', 'goblin_barrel', 'dart_goblin', 'goblin_gang', 'inferno_tower', 'ice_spirit', 'rocket', 'barbarian_barrel'] },
+  // Arena 10: Domuz Dağı (max 2 Evo, Efsanevi/Şampiyon yok)
+  { minArena: 10, maxArena: 12, title: 'Evrimli Tesla & X-Yayı Kuşatma', titleEn: 'Evo Tesla & X-Bow Siege', winRate: 58.2, matches: '18.6k', evoSlugs: ['tesla', 'archers'], slugs: ['tesla', 'archers', 'x_bow', 'knight', 'skeletons', 'ice_spirit', 'fireball', 'barbarian_barrel'] },
+  { minArena: 10, maxArena: 12, title: 'Golem & Avcı Yıldırım Baskı', titleEn: 'Golem & Hunter Lightning Beatdown', winRate: 59.4, matches: '20.3k', evoSlugs: ['bomber', 'zap'], slugs: ['bomber', 'zap', 'golem', 'hunter', 'baby_dragon', 'dark_prince', 'mega_minion', 'lightning'] },
+  { minArena: 10, maxArena: 12, title: 'Elit Barbarlar & Havan Kontrol', titleEn: 'Elite Barbarians & Mortar Control', winRate: 57.9, matches: '16.8k', evoSlugs: ['mortar', 'bats'], slugs: ['mortar', 'bats', 'elite_barbarians', 'ice_golem', 'musketeer', 'dart_goblin', 'poison', 'barbarian_barrel'] },
+  // Arena 11: Elektrik Vadisi (Efsanevi açılır, Şampiyon yok)
+  { minArena: 11, maxArena: 15, title: 'Mega Şövalye & Koç Binicisi Baskı', titleEn: 'Mega Knight & Ram Rider Pressure', winRate: 58.8, matches: '22.6k', evoSlugs: ['bats', 'zap'], slugs: ['bats', 'zap', 'mega_knight', 'ram_rider', 'electro_wizard', 'inferno_dragon', 'guards', 'poison'] },
+  { minArena: 11, maxArena: 15, title: 'Klasik 2.6 Domuz Binicisi Döngüsü', titleEn: 'Classic 2.6 Hog Rider Cycle', winRate: 56.5, matches: '31.4k', evoSlugs: ['skeletons', 'ice_spirit'], slugs: ['skeletons', 'ice_spirit', 'hog_rider', 'musketeer', 'ice_golem', 'cannon', 'fireball', 'the_log'] },
+  { minArena: 11, maxArena: 15, title: 'Prenses & Tomruk Klasik Log Bait', titleEn: 'Princess & The Log Classic Bait', winRate: 59.3, matches: '28.5k', evoSlugs: ['valkyrie', 'ice_spirit'], slugs: ['valkyrie', 'ice_spirit', 'princess', 'dart_goblin', 'goblin_gang', 'inferno_tower', 'goblin_barrel', 'the_log'] },
+  { minArena: 11, maxArena: 15, title: 'Madenci & Zehir Hızlı Kontrol', titleEn: 'Miner & Poison Fast Control', winRate: 58.4, matches: '24.8k', evoSlugs: ['knight', 'bats'], slugs: ['knight', 'bats', 'miner', 'poison', 'bomb_tower', 'spear_goblins', 'ice_spirit', 'the_log'] },
+  // Arena 12-15: Ürkütücü Kasaba -> Madencinin Madeni (Efsanevi serbest, Şampiyon yok)
+  { minArena: 12, maxArena: 15, title: 'Mezarlık & Buz Büyücüsü Splashyard', titleEn: 'Graveyard & Ice Wizard Splashyard', winRate: 59.2, matches: '19.3k', evoSlugs: ['knight', 'skeletons'], slugs: ['knight', 'skeletons', 'graveyard', 'baby_dragon', 'ice_wizard', 'tombstone', 'poison', 'barbarian_barrel'] },
+  { minArena: 13, maxArena: 15, title: 'Lav Tazısı & Balon Çift Ejder', titleEn: 'Lava Hound & Balloon Double Dragon', winRate: 58.6, matches: '20.4k', evoSlugs: ['zap', 'barbarians'], slugs: ['zap', 'barbarians', 'lava_hound', 'balloon', 'inferno_dragon', 'skeleton_dragons', 'tombstone', 'fireball'] },
+  { minArena: 14, maxArena: 15, title: 'P.E.K.K.A & Oduncu Köprü Spam', titleEn: 'P.E.K.K.A & Lumberjack Bridge Spam', winRate: 60.4, matches: '29.2k', evoSlugs: ['pekka', 'battle_ram'], slugs: ['pekka', 'battle_ram', 'bandit', 'royal_ghost', 'electro_wizard', 'lumberjack', 'zap', 'poison'] },
+  { minArena: 15, maxArena: 15, title: 'Elektro Dev & Atıcı Kasırga Yıldırım', titleEn: 'Electro Giant & Bowler Tornado', winRate: 58.2, matches: '19.5k', evoSlugs: ['knight', 'zap'], slugs: ['knight', 'zap', 'electro_giant', 'bowler', 'baby_dragon', 'goblin_cage', 'lightning', 'tornado'] },
+  // Arena 16-32: Şampiyonlar dahil tam meta
+  { minArena: 16, maxArena: 32, title: 'Evrimli Valkür & Prenses Log Bait', titleEn: 'Evo Valkyrie Princess Log Bait', winRate: 59.3, matches: '28.5k', evoSlugs: ['valkyrie', 'ice_spirit'], slugs: ['valkyrie', 'ice_spirit', 'princess', 'dart_goblin', 'goblin_gang', 'cannon', 'goblin_barrel', 'the_log'] },
+  { minArena: 16, maxArena: 32, title: 'Evrimli P.E.K.K.A & Koçbaşı Köprü Spam', titleEn: 'Evo P.E.K.K.A Battle Ram Bridge Spam', winRate: 60.4, matches: '29.2k', evoSlugs: ['pekka', 'battle_ram'], slugs: ['pekka', 'battle_ram', 'bandit', 'royal_ghost', 'electro_wizard', 'magic_archer', 'zap', 'poison'] },
+  { minArena: 16, maxArena: 32, title: 'Evrimli Havan & İskelet Fıçısı Bait', titleEn: 'Evo Mortar Skeleton Barrel Bait', winRate: 61.1, matches: '23.7k', evoSlugs: ['mortar', 'skeleton_barrel'], slugs: ['mortar', 'skeleton_barrel', 'barbarian_barrel', 'ice_wizard', 'goblin_gang', 'cannon_cart', 'suspicious_bush', 'fireball'] },
+  { minArena: 16, maxArena: 32, title: 'Kraliyet Devi & Balıkçı Evrimli', titleEn: 'Evo Royal Giant Fisherman Control', winRate: 59.7, matches: '25.1k', evoSlugs: ['royal_giant', 'skeletons'], slugs: ['royal_giant', 'skeletons', 'fisherman', 'hunter', 'royal_ghost', 'electro_spirit', 'fireball', 'the_log'] },
+  { minArena: 17, maxArena: 32, title: 'Kraliçe Okçu & Kraliyet Domuzları', titleEn: 'Archer Queen & Royal Hogs Cycle', winRate: 59.9, matches: '22.8k', evoSlugs: ['royal_recruits', 'cannon'], slugs: ['royal_recruits', 'cannon', 'archer_queen', 'royal_hogs', 'earthquake', 'ice_spirit', 'skeletons', 'the_log'] },
+  { minArena: 18, maxArena: 32, title: 'Küçük Prens & Madenci Zehir', titleEn: 'Little Prince & Miner Poison Control', winRate: 59.4, matches: '24.1k', evoSlugs: ['knight', 'wall_breakers'], slugs: ['knight', 'wall_breakers', 'little_prince', 'miner', 'poison', 'bomb_tower', 'bats', 'the_log'] },
+  { minArena: 18, maxArena: 32, title: 'Golem & Gece Cadısı Yıldırım Baskı', titleEn: 'Golem Night Witch Lightning Beatdown', winRate: 57.5, matches: '18.2k', evoSlugs: ['bomber', 'zap'], slugs: ['bomber', 'zap', 'golem', 'night_witch', 'baby_dragon', 'lumberjack', 'tornado', 'lightning'] },
+  { minArena: 18, maxArena: 32, title: 'X-Yayı 3.0 Tesla Evrimli Döngü', titleEn: 'X-Bow 3.0 Evo Tesla Cycle', winRate: 56.8, matches: '17.4k', evoSlugs: ['tesla', 'archers'], slugs: ['tesla', 'archers', 'x_bow', 'knight', 'skeletons', 'electro_spirit', 'fireball', 'the_log'] },
+];
+
+function hydrateCuratedDeckItem(preset, arenaNum, idxNum) {
+  const indexes = getOfficialCardIndexes();
+  const rules = getArenaRuleSetServer(arenaNum);
+  const evoSet = new Set(rules.maxEvo > 0 ? (preset.evoSlugs || []) : []);
+  const heroSet = new Set(rules.maxHero > 0 ? (preset.heroSlugs || []) : []);
+  const rawCards = preset.slugs.map((slug) =>
+    buildRichDeckCard(
+      {
+        slug,
+        nameEn: slug.replace(/_/g, ' '),
+        nameTr: slug.replace(/_/g, ' '),
+        evo: evoSet.has(slug),
+        hero: heroSet.has(slug),
+      },
+      indexes
+    )
+  );
+  const cards = enforceArenaDeckSlotsServer(rawCards, arenaNum);
+  const avg = (cards.reduce((s, c) => s + (c.elixir || 3), 0) / cards.length).toFixed(1);
+  return {
+    id: `rh-curated-a${arenaNum}-${idxNum + 1}-${preset.slugs.slice(0, 2).join('-')}`,
+    arenaNum,
+    title: preset.title,
+    titleEn: preset.titleEn || preset.title,
+    winRate: preset.winRate,
+    matchesCount: String(preset.matches || '14.5k'),
+    avgElixir: avg,
+    source: 'curated-fallback',
+    cards,
+  };
+}
+
+function buildFallbackArenaDecks(arenaNum) {
+  const n = Math.max(0, Math.min(32, Number(arenaNum) || 0));
+  if (n === 0) {
+    return [hydrateCuratedDeckItem(ARENA_FALLBACK_PRESETS[0], 0, 0)];
+  }
+  const legalHydrated = [];
+  ARENA_FALLBACK_PRESETS.forEach((preset, idx) => {
+    const item = hydrateCuratedDeckItem(preset, n, idx);
+    if (isDeckLegalForArenaServer(item.cards, n)) {
+      legalHydrated.push({ preset, item });
+    }
+  });
+  const primary = legalHydrated
+    .filter(({ preset }) => n >= preset.minArena && n <= preset.maxArena)
+    .map(({ item }) => item);
+  if (primary.length >= 3) {
+    return primary.slice(0, 8);
+  }
+  const primaryIds = new Set(primary.map((d) => d.id));
+  const secondary = legalHydrated
+    .filter(({ preset, item }) => !primaryIds.has(item.id) && preset.minArena <= n)
+    .sort((a, b) => b.preset.minArena - a.preset.minArena)
+    .map(({ item }) => item);
+  return [...primary, ...secondary].slice(0, 8);
+}
+
+// Varsayilan 7000 deste limiti (ortam degiskeni MAX_META_POOL_SIZE ile degistirilebilir)
+const MAX_META_POOL_SIZE = Number(process.env.MAX_META_POOL_SIZE || 7000);
+
+function parseClashBattleTimeMs(rawTime) {
+  if (!rawTime) return Date.now();
+  const str = String(rawTime).trim();
+  const m = str.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})/);
+  if (m) {
+    const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}Z`;
+    const parsed = Date.parse(iso);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  const direct = Date.parse(str);
+  return Number.isNaN(direct) ? Date.now() : direct;
+}
+
+function buildValidatedDeckCards(rawCards, indexes) {
+  let evoAssigned = 0;
+  let heroAssigned = 0;
+  const candidateEvos = [];
+  const candidateHeroes = [];
+
+  rawCards.forEach((c) => {
+    const cid = Number(c.id || 0);
+    const lvl = Number(c.evolutionLevel || 0);
+    const officialCard = indexes.byId.get(cid);
+    const supportsEvo = officialCard
+      ? ((Number(officialCard.maxEvolutionLevel || 0) & 1) !== 0) || Boolean(officialCard.iconUrls?.evolutionMedium)
+      : Boolean(LOCAL_CARD_BY_ID.get(cid)?.evo);
+    const supportsHero = officialCard
+      ? ((Number(officialCard.maxEvolutionLevel || 0) & 2) !== 0) || Boolean(officialCard.iconUrls?.heroMedium)
+      : Boolean(LOCAL_CARD_BY_ID.get(cid)?.hero);
+    if (((lvl & 1) !== 0 || c.evo) && supportsEvo) candidateEvos.push(cid);
+    if (((lvl & 2) !== 0 || c.hero) && supportsHero) candidateHeroes.push(cid);
+  });
+
+  const evoSet = new Set(candidateEvos.slice(0, 2));
+  const heroSet = new Set(candidateHeroes.filter((id) => !evoSet.has(id)).slice(0, 1));
+
+  const builtCards = rawCards.map((c) => {
+    const cid = Number(c.id || 0);
+    const wantEvo = evoSet.has(cid) && evoAssigned < 2;
+    const wantHero = !wantEvo && heroSet.has(cid) && heroAssigned < 1;
+    const built = buildRichDeckCard(
+      {
+        id: cid,
+        nameEn: c.name || c.nameEn,
+        nameTr: c.nameTr,
+        elixir: c.elixirCost || c.elixir,
+        rarity: c.rarity,
+        evo: wantEvo,
+        hero: wantHero,
+      },
+      indexes
+    );
+    if (built.evo) evoAssigned += 1;
+    if (built.hero) heroAssigned += 1;
+    return built;
+  });
+
+  return [
+    ...builtCards.filter((c) => c.evo),
+    ...builtCards.filter((c) => !c.evo && c.hero),
+    ...builtCards.filter((c) => !c.evo && !c.hero),
+  ];
+}
+
+const MAX_SEEN_BATTLES = 10000;
+
+const META_DECAY_HALF_LIFE_DAYS = 14;
+const META_STALE_MAX_AGE_DAYS = 45;
+
+function computeMetaDecayFactor(lastSeenAt, nowMs = Date.now()) {
+  const lastMs = Date.parse(lastSeenAt || '') || 0;
+  if (!lastMs) return 0.25;
+  const ageDays = Math.max(0, (nowMs - lastMs) / (24 * 60 * 60 * 1000));
+  return Math.pow(0.5, ageDays / META_DECAY_HALF_LIFE_DAYS);
+}
+
+function getDecayedMetaUses(entry, nowMs = Date.now()) {
+  const rawUses = Math.max(1, Number(entry?.uses || 1));
+  return rawUses * computeMetaDecayFactor(entry?.lastSeenAt, nowMs);
+}
+
+function isStaleMetaPoolEntry(entry, nowMs = Date.now()) {
+  const lastMs = Date.parse(entry?.lastSeenAt || '') || 0;
+  if (!lastMs) return false;
+  const ageDays = (nowMs - lastMs) / (24 * 60 * 60 * 1000);
+  if (ageDays > 60) return true;
+  if (ageDays > META_STALE_MAX_AGE_DAYS && getDecayedMetaUses(entry, nowMs) < 1.0) return true;
+  return false;
+}
+
+function harvestBattlesIntoMetaPool(battles = [], explicitIndexes = null) {
+  if (!Array.isArray(battles) || battles.length === 0) return { harvestedCount: 0, poolSize: 0 };
+  const indexes = explicitIndexes || getOfficialCardIndexes();
+  const currentPool = readStore('meta_decks_pool', META_POOL_FILE, []);
+  const seenBattlesRaw = readStore('meta_seen_battles', META_SEEN_BATTLES_FILE, []);
+  const seenList = Array.isArray(seenBattlesRaw) ? [...seenBattlesRaw] : [];
+  const seenSet = new Set(seenList);
+  const poolMap = new Map();
+  if (Array.isArray(currentPool)) {
+    currentPool.forEach((item) => {
+      if (!item || !item.sig) return;
+      if (Array.isArray(item.cardIds) && item.cardIds.length === 8) {
+        poolMap.set(item.sig, item);
+      } else if (Array.isArray(item.cards) && item.cards.length === 8) {
+        poolMap.set(item.sig, {
+          sig: item.sig,
+          cardIds: item.cards.map((c) => Number(c.id || 0)).filter(Boolean),
+          evoIds: item.cards.filter((c) => c.evo).map((c) => Number(c.id || 0)).filter(Boolean),
+          heroIds: item.cards.filter((c) => c.hero).map((c) => Number(c.id || 0)).filter(Boolean),
+          uses: Number(item.uses || 1),
+          wins: Number(item.wins || 0),
+          losses: Number(item.losses || 0),
+          arenaNum: Number(item.arenaNum || 0),
+          avgTrophies: Number(item.avgTrophies || 9000),
+          firstSeenAt: item.firstSeenAt,
+          lastSeenAt: item.lastSeenAt,
+        });
+      }
+    });
+  }
+
+  let harvestedCount = 0;
+  let newSeenAdded = 0;
+
+  const absorbOne = (participant, won, lost, battleTsMs, bType = '') => {
+    if (!participant || !Array.isArray(participant.cards) || participant.cards.length !== 8) return;
+    const rawCards = participant.cards;
+    const idsSorted = rawCards.map((c) => Number(c.id || 0)).filter(Boolean).sort((a, b) => a - b);
+    if (idsSorted.length !== 8 || new Set(idsSorted).size !== 8) return;
+
+    const sig = idsSorted.join(':');
+    const trophies =
+      typeof participant.startingTrophies === 'number' && participant.startingTrophies > 0
+        ? Math.round(participant.startingTrophies)
+        : 0;
+    const seenIso = new Date(battleTsMs || Date.now()).toISOString();
+    const existing = poolMap.get(sig);
+    const validatedCards = buildValidatedDeckCards(rawCards, indexes);
+    const cardIds = validatedCards.map((c) => Number(c.id || 0)).filter(Boolean);
+    const evoIds = validatedCards.filter((c) => c.evo).map((c) => Number(c.id || 0)).filter(Boolean);
+    const heroIds = validatedCards.filter((c) => c.hero).map((c) => Number(c.id || 0)).filter(Boolean);
+    const maxUnlock = getDeckMaxUnlockArenaServer(validatedCards);
+    const isRankedType = ['pathOfLegend', 'trail', 'ranked'].includes(bType);
+
+    if (!existing) {
+      const avgTrophies = trophies || 9000;
+      const computedArena =
+        isRankedType || (trophies > 0 && trophies < 300 && (maxUnlock >= 3 || evoIds.length > 0 || heroIds.length > 0))
+          ? Math.max(24, maxUnlock)
+          : Math.max(getArenaNumberByTrophiesServer(avgTrophies), maxUnlock);
+      poolMap.set(sig, {
+        sig,
+        cardIds,
+        evoIds,
+        heroIds,
+        uses: 1,
+        wins: won ? 1 : 0,
+        losses: lost ? 1 : 0,
+        arenaNum: computedArena,
+        avgTrophies,
+        firstSeenAt: seenIso,
+        lastSeenAt: seenIso,
+      });
+    } else {
+      const prevUses = Number(existing.uses || 1);
+      const nextUses = prevUses + 1;
+      const nextWins = Number(existing.wins || 0) + (won ? 1 : 0);
+      const nextLosses = Number(existing.losses || 0) + (lost ? 1 : 0);
+      const nextAvgTrophies =
+        trophies > 0
+          ? Math.round(((Number(existing.avgTrophies || trophies) * prevUses) + trophies) / nextUses)
+          : Number(existing.avgTrophies || 9000);
+      const prevLastMs = Date.parse(existing.lastSeenAt || '') || 0;
+      const nextLastIso = battleTsMs >= prevLastMs ? seenIso : existing.lastSeenAt;
+      const oldSpecialCount = (existing.evoIds?.length || 0) + (existing.heroIds?.length || 0);
+      const newSpecialCount = evoIds.length + heroIds.length;
+      const keepNewSlots = newSpecialCount >= oldSpecialCount;
+      const computedArena =
+        isRankedType || (trophies > 0 && trophies < 300 && (maxUnlock >= 3 || evoIds.length > 0 || heroIds.length > 0))
+          ? Math.max(24, maxUnlock)
+          : Math.max(getArenaNumberByTrophiesServer(nextAvgTrophies), maxUnlock);
+      poolMap.set(sig, {
+        sig,
+        cardIds: keepNewSlots ? cardIds : existing.cardIds,
+        evoIds: keepNewSlots ? evoIds : (existing.evoIds || []),
+        heroIds: keepNewSlots ? heroIds : (existing.heroIds || []),
+        uses: nextUses,
+        wins: nextWins,
+        losses: nextLosses,
+        arenaNum: Math.max(Number(existing.arenaNum || 0), computedArena),
+        avgTrophies: nextAvgTrophies,
+        firstSeenAt: existing.firstSeenAt || seenIso,
+        lastSeenAt: nextLastIso,
+      });
+    }
+    harvestedCount += 1;
+  };
+
+  battles.forEach((battle) => {
+    const bType = String(battle?.type || '');
+    if (
+      !['PvP', 'pathOfLegend', 'trail', 'ranked'].includes(bType) &&
+      !bType.toLowerCase().includes('ladder')
+    ) {
+      return;
+    }
+    const team = battle?.team?.[0];
+    const opp = battle?.opponent?.[0];
+    if (!team || !opp) return;
+    const tTag = String(team.tag || '').trim().toUpperCase();
+    const oTag = String(opp.tag || '').trim().toUpperCase();
+    const bTime = String(battle?.battleTime || '').trim();
+    const battleKey = bTime && (tTag || oTag) ? `${bTime}|${[tTag, oTag].sort().join('|')}` : '';
+    if (battleKey) {
+      if (seenSet.has(battleKey)) return;
+      seenSet.add(battleKey);
+      seenList.push(battleKey);
+      newSeenAdded += 1;
+    }
+    const tc = Number(team.crowns || 0);
+    const oc = Number(opp.crowns || 0);
+    const bMs = parseClashBattleTimeMs(battle?.battleTime);
+    absorbOne(team, tc > oc, oc > tc, bMs, bType);
+    absorbOne(opp, oc > tc, tc > oc, bMs, bType);
+  });
+
+  if (newSeenAdded > 0) {
+    const trimmedSeen = seenList.slice(-MAX_SEEN_BATTLES);
+    writeStore('meta_seen_battles', META_SEEN_BATTLES_FILE, trimmedSeen);
+  }
+
+  if (harvestedCount === 0) return { harvestedCount: 0, poolSize: poolMap.size };
+
+  const decayNowMs = Date.now();
+  let nextList = Array.from(poolMap.values()).filter((entry) => !isStaleMetaPoolEntry(entry, decayNowMs));
+  nextList.sort((a, b) => getDecayedMetaUses(b, decayNowMs) - getDecayedMetaUses(a, decayNowMs));
+  if (MAX_META_POOL_SIZE > 0 && nextList.length > MAX_META_POOL_SIZE) {
+    nextList = nextList.slice(0, MAX_META_POOL_SIZE);
+  }
+
+  writeStore('meta_decks_pool', META_POOL_FILE, nextList);
+  arenaDecksCache.clear();
+  if (cachedMetaEngine && Array.isArray(cachedMetaEngine.decks)) {
+    const { decks: refreshedLive } = buildLivePoolDecks(indexes, { competitiveOnly: true });
+    const seenSig = new Set(refreshedLive.map((d) => d.sig));
+    const preservedFallback = cachedMetaEngine.decks.filter(
+      (d) => d && d.source !== 'live-api' && !seenSig.has(d.sig)
+    );
+    cachedMetaEngine = {
+      ...cachedMetaEngine,
+      decks: [...refreshedLive, ...preservedFallback],
+      updatedAt: new Date().toISOString(),
+    };
+  }
+  return { harvestedCount, poolSize: nextList.length };
+}
+
+function poolEntryToApiDeck(entry, totalUsesInPool, indexes) {
+  let rawInputCards = [];
+  if (Array.isArray(entry.cardIds) && entry.cardIds.length === 8) {
+    const evoSet = new Set((entry.evoIds || []).map((id) => Number(id)));
+    const heroSet = new Set((entry.heroIds || []).map((id) => Number(id)));
+    rawInputCards = entry.cardIds.map((id) => {
+      const numId = Number(id);
+      const base = indexes.byId.get(numId);
+      return {
+        id: numId,
+        name: base?.name || '',
+        elixirCost: base?.elixirCost,
+        rarity: base?.rarity,
+        evo: evoSet.has(numId),
+        hero: heroSet.has(numId),
+      };
+    });
+  } else if (Array.isArray(entry.cards) && entry.cards.length === 8) {
+    rawInputCards = entry.cards;
+  }
+  const cards = buildValidatedDeckCards(rawInputCards, indexes);
+  const titles = buildBilingualDeckTitle(cards);
+  const uses = Math.max(1, Number(entry.uses || 1));
+  const decayedUses = getDecayedMetaUses(entry);
+  const wins = Number(entry.wins || 0);
+  const smoothedWin = Number((((wins + 2.75) / (uses + 5)) * 100).toFixed(1));
+  const useRate = Number(Math.min(45, (decayedUses / Math.max(1, totalUsesInPool)) * 100 * 10).toFixed(1));
+  const avgElixir = (
+    cards.reduce((s, c) => s + (c.elixir || 3), 0) / Math.max(1, cards.length)
+  ).toFixed(1);
+  const maxUnlock = getDeckMaxUnlockArenaServer(cards);
+  const hasSpecial = cards.some((c) => c.evo || c.hero);
+  const rawArena = entry.arenaNum ?? getArenaNumberByTrophiesServer(entry.avgTrophies || 9000);
+  const fixedArenaNum =
+    rawArena < 3 && (maxUnlock >= 3 || hasSpecial)
+      ? Math.max(24, maxUnlock)
+      : Math.max(rawArena, maxUnlock);
+  return {
+    id: `rh-live-${String(entry.sig || '').replace(/:/g, '-').slice(0, 64)}`,
+    sig: entry.sig,
+    arenaNum: fixedArenaNum,
+    avgTrophies: entry.avgTrophies || 9000,
+    title: titles.title,
+    titleEn: titles.titleEn,
+    winRate: Math.max(46.0, Math.min(75.0, smoothedWin)),
+    useRate,
+    uses,
+    wins,
+    losses: Number(entry.losses || 0),
+    firstSeenAt: entry.firstSeenAt,
+    lastSeenAt: entry.lastSeenAt,
+    matchesCount: String(uses),
+    avgElixir,
+    source: 'live-api',
+    cards,
+  };
+}
+
+function buildServerPlayerCardIndex(apiCards = []) {
+  if (!Array.isArray(apiCards) || apiCards.length === 0) return null;
+  const capLevel = Math.max(14, ...apiCards.map((c) => Number(c?.maxLevel || 14)));
+  const byId = new Map();
+  const byName = new Map();
+  const levels = [];
+  apiCards.forEach((c) => {
+    if (!c || !c.name) return;
+    const maxL = Number(c.maxLevel || capLevel);
+    const rawL = Number(c.level || 1);
+    const displayLevel = Math.max(1, rawL + (capLevel - maxL));
+    const evoLvl = Number(c.evolutionLevel || 0);
+    const entry = {
+      id: Number(c.id || 0),
+      name: String(c.name).trim().toLowerCase(),
+      rawName: String(c.name).trim(),
+      elixir: Number(c.elixirCost || 3),
+      rarity: String(c.rarity || 'common').toLowerCase(),
+      displayLevel,
+      evoUnlocked: (evoLvl & 1) !== 0,
+      heroUnlocked: (evoLvl & 2) !== 0,
+    };
+    if (entry.id) byId.set(entry.id, entry);
+    byName.set(entry.name, entry);
+    levels.push(displayLevel);
+  });
+  levels.sort((a, b) => b - a);
+  const topSlice = levels.slice(0, Math.min(12, levels.length));
+  const topBenchmark =
+    topSlice.length > 0
+      ? topSlice.reduce((s, v) => s + v, 0) / topSlice.length
+      : capLevel;
+  const ownedList = Array.from(byId.values()).sort((a, b) => b.displayLevel - a.displayLevel);
+  return { byId, byName, ownedList, topBenchmark: Math.max(9, topBenchmark) };
+}
+
+function buildPersonalized100MetaDecks(sortedDecks, playerIndex, indexes, filterCardIds = []) {
+  if (!playerIndex || !Array.isArray(sortedDecks) || sortedDecks.length === 0) return [];
+  if (!Array.isArray(playerIndex.ownedList) || playerIndex.ownedList.length < 8) return [];
+
+  const natural100Count = sortedDecks.filter(
+    (d) => scoreDeckForServerBestMatch(d, playerIndex) >= 100
+  ).length;
+  if (natural100Count >= 2) return [];
+
+  const requiredSet = new Set((filterCardIds || []).map((id) => Number(id)).filter(Boolean));
+  const topRealScore = scoreDeckForServerBestMatch(sortedDecks[0], playerIndex);
+  const candidates = sortedDecks.slice(0, 10);
+  const results = [];
+  const seenAdaptedSigs = new Set(
+    sortedDecks
+      .filter((d) => scoreDeckForServerBestMatch(d, playerIndex) >= 100)
+      .map((d) =>
+        (d.cards || [])
+          .map((c) => `${Number(c.id || 0)}:${c.evo ? 1 : 0}:${c.hero ? 1 : 0}`)
+          .sort()
+          .join('|')
+      )
+  );
+
+  const getPlayerEntry = (card) =>
+    (card?.id && playerIndex.byId.get(Number(card.id))) ||
+    playerIndex.byName.get(String(card?.nameEn || card?.name || '').trim().toLowerCase()) ||
+    null;
+
+  const alignSpecialsToPlayer = (cardsArr) => {
+    let evos = 0;
+    let heroes = 0;
+    return cardsArr.map((c) => {
+      const pEntry = getPlayerEntry(c);
+      const cid = Number(c?.id || 0);
+      const official = indexes?.byId?.get(cid);
+      const local = LOCAL_CARD_BY_ID.get(cid);
+      const supportsEvo = official
+        ? ((Number(official.maxEvolutionLevel || 0) & 1) !== 0) || Boolean(official.iconUrls?.evolutionMedium)
+        : Boolean(local?.evo);
+      const supportsHero = official
+        ? ((Number(official.maxEvolutionLevel || 0) & 2) !== 0) || Boolean(official.iconUrls?.heroMedium)
+        : Boolean(local?.hero);
+      let evo = false;
+      let hero = false;
+      if (pEntry?.evoUnlocked && supportsEvo && evos < 2) {
+        evo = true;
+        evos += 1;
+      } else if (pEntry?.heroUnlocked && supportsHero && heroes < 1) {
+        hero = true;
+        heroes += 1;
+      }
+      return { ...c, evo, hero };
+    });
+  };
+
+  for (const baseDeck of candidates) {
+    if (results.length >= 2) break;
+    if (!Array.isArray(baseDeck?.cards) || baseDeck.cards.length !== 8) continue;
+
+    let workingCards = alignSpecialsToPlayer(baseDeck.cards);
+    let workingScore = scoreDeckForServerBestMatch({ cards: workingCards }, playerIndex);
+
+    // Eğer eksik veya seviyesi düşük kartlar yüzünden hâlâ 100 değilse, en fazla 2 kartı oyuncunun en güçlü eşdeğer kartıyla uyarla
+    for (let step = 0; step < 2 && workingScore < 100; step += 1) {
+      let weakestIdx = -1;
+      let weakestLevel = Infinity;
+      workingCards.forEach((c, idx) => {
+        const cid = Number(c?.id || 0);
+        if (requiredSet.has(cid)) return;
+        const pEntry = getPlayerEntry(c);
+        const lvl = pEntry ? pEntry.displayLevel : -1;
+        if (lvl < weakestLevel) {
+          weakestLevel = lvl;
+          weakestIdx = idx;
+        }
+      });
+      if (weakestIdx < 0 || weakestLevel >= playerIndex.topBenchmark) break;
+
+      const targetCard = workingCards[weakestIdx];
+      const targetElixir = Number(targetCard?.elixir || 3);
+      const usedIds = new Set(workingCards.map((c) => Number(c?.id || 0)));
+      const targetLocal = LOCAL_CARD_BY_ID.get(Number(targetCard?.id || 0));
+      const targetIsSpell = Boolean(targetLocal?.isSpell || /zap|log|arrow|fireball|poison|rocket|freeze|tornado|lightning|earthquake|snowball|rage|mirror|clone|barbarian barrel|void|vines|goblin curse/i.test(String(targetCard?.nameEn || '')));
+
+      let bestSub = null;
+      let bestSubScore = -1;
+      const isChampCard = (cardObj) => {
+        const rar = String(cardObj?.rarity || '').trim().toLowerCase();
+        return rar === 'champion' || rar === 'şampiyon';
+      };
+      const otherChampCount = workingCards.reduce(
+        (cnt, c, idx) => (idx !== weakestIdx && isChampCard(c) ? cnt + 1 : cnt),
+        0
+      );
+      for (const owned of playerIndex.ownedList) {
+        if (!owned?.id || usedIds.has(owned.id)) continue;
+        if (owned.displayLevel <= weakestLevel) continue;
+        const ownedOfficial = indexes?.byId?.get(owned.id);
+        const ownedLocal = LOCAL_CARD_BY_ID.get(owned.id);
+        if (
+          otherChampCount >= 2 &&
+          (isChampCard(owned) || isChampCard(ownedOfficial) || isChampCard(ownedLocal))
+        ) {
+          continue;
+        }
+        const ownedIsSpell = Boolean(ownedLocal?.isSpell || /zap|log|arrow|fireball|poison|rocket|freeze|tornado|lightning|earthquake|snowball|rage|mirror|clone|barbarian barrel|void|vines|goblin curse/i.test(String(owned.rawName || owned.name || '')));
+        const roleBonus = ownedIsSpell === targetIsSpell ? 10 : 0;
+        const elixirPenalty = Math.abs((owned.elixir || 3) - targetElixir) * 1.5;
+        const candidateScore = owned.displayLevel * 4 + roleBonus - elixirPenalty + (owned.evoUnlocked ? 3 : 0);
+        if (candidateScore > bestSubScore) {
+          bestSubScore = candidateScore;
+          bestSub = owned;
+        }
+      }
+      if (!bestSub) break;
+
+      const officialSub = indexes?.byId?.get(bestSub.id);
+      const trialRaw = workingCards.map((c, idx) =>
+        idx === weakestIdx
+          ? {
+              id: bestSub.id,
+              name: officialSub?.name || bestSub.rawName || bestSub.name,
+              elixirCost: officialSub?.elixirCost || bestSub.elixir,
+              rarity: officialSub?.rarity || bestSub.rarity,
+              evo: bestSub.evoUnlocked,
+              hero: bestSub.heroUnlocked,
+            }
+          : c
+      );
+      const alignedTrial = alignSpecialsToPlayer(trialRaw);
+      const nextScore = scoreDeckForServerBestMatch({ cards: alignedTrial }, playerIndex);
+      if (nextScore > workingScore) {
+        workingCards = alignedTrial;
+        workingScore = nextScore;
+      } else {
+        break;
+      }
+    }
+
+    const builtCards = buildValidatedDeckCards(workingCards, indexes);
+    const playerHasAnySpecial = playerIndex.ownedList.some(
+      (c) => Boolean(c.evoUnlocked || c.heroUnlocked)
+    );
+    if (playerHasAnySpecial && !builtCards.some((c) => Boolean(c?.evo || c?.hero))) continue;
+    const finalScore = scoreDeckForServerBestMatch({ cards: builtCards }, playerIndex);
+    if (finalScore <= topRealScore && finalScore < 100) continue;
+
+    const fullSig = builtCards
+      .map((c) => `${Number(c.id || 0)}:${c.evo ? 1 : 0}:${c.hero ? 1 : 0}`)
+      .sort()
+      .join('|');
+    if (seenAdaptedSigs.has(fullSig)) continue;
+    seenAdaptedSigs.add(fullSig);
+
+    const titles = buildBilingualDeckTitle(builtCards);
+    const avgElixir = (
+      builtCards.reduce((s, c) => s + (c.elixir || 3), 0) / Math.max(1, builtCards.length)
+    ).toFixed(1);
+
+    results.push({
+      id: `rh-best100-${builtCards.map((c) => c.id).sort((a, b) => a - b).join('-').slice(0, 48)}`,
+      sig: builtCards.map((c) => c.id).sort((a, b) => a - b).join(':'),
+      arenaNum: baseDeck.arenaNum || 24,
+      avgTrophies: baseDeck.avgTrophies || 9000,
+      title: titles.title,
+      titleEn: titles.titleEn,
+      baseMetaTitle: baseDeck.title,
+      baseMetaTitleEn: baseDeck.titleEn,
+      winRate: baseDeck.winRate || 54.0,
+      useRate: baseDeck.useRate || 1.0,
+      uses: baseDeck.uses || 5,
+      matchesCount: baseDeck.matchesCount || String(baseDeck.uses || 5),
+      avgElixir,
+      source: baseDeck.source || 'live-api',
+      isPersonalized100: true,
+      personalizedScore: finalScore,
+      cards: builtCards,
+    });
+  }
+
+  return results;
+}
+
+function scoreDeckForServerBestMatch(deck, pIndex) {
+  if (!pIndex || !Array.isArray(deck?.cards) || deck.cards.length === 0) return 0;
+  let ownedCount = 0;
+  let levelSum = 0;
+  let evoNeeded = 0;
+  let evoOwned = 0;
+  let heroNeeded = 0;
+  let heroOwned = 0;
+  deck.cards.forEach((c) => {
+    const entry =
+      (c?.id && pIndex.byId.get(Number(c.id))) ||
+      pIndex.byName.get(String(c?.nameEn || c?.name || '').trim().toLowerCase());
+    if (entry) {
+      ownedCount += 1;
+      levelSum += entry.displayLevel;
+    }
+    if (c?.evo && evoNeeded < 2) {
+      evoNeeded += 1;
+      if (entry?.evoUnlocked) evoOwned += 1;
+    } else if (c?.hero && heroNeeded < 1) {
+      heroNeeded += 1;
+      if (entry?.heroUnlocked) heroOwned += 1;
+    }
+  });
+  const ownershipRatio = ownedCount / Math.max(1, deck.cards.length);
+  const avgLevelNum = ownedCount > 0 ? levelSum / ownedCount : 0;
+  const levelRatio = Math.min(1, avgLevelNum / pIndex.topBenchmark);
+  const specialNeeded = evoNeeded + heroNeeded;
+  const specialOwned = evoOwned + heroOwned;
+  const specialRatio = specialNeeded > 0 ? specialOwned / specialNeeded : 1;
+  return Math.max(
+    0,
+    Math.min(100, Math.round(ownershipRatio * 35 + levelRatio * 35 + specialRatio * 30))
+  );
+}
+
+function sortMetaDecksList(decks, sortMode = 'popular', playerIndex = null) {
+  const mode = String(sortMode || 'popular').trim().toLowerCase();
+  const list = Array.isArray(decks) ? [...decks] : [];
+  if (mode === 'bestforme' && playerIndex) {
+    const scored = list.map((d) => {
+      let lvlSum = 0;
+      let ownedCnt = 0;
+      (d?.cards || []).forEach((c) => {
+        const entry =
+          (c?.id && playerIndex.byId.get(Number(c.id))) ||
+          playerIndex.byName.get(String(c?.nameEn || c?.name || '').trim().toLowerCase());
+        if (entry) {
+          ownedCnt += 1;
+          lvlSum += entry.displayLevel;
+        }
+      });
+      const avgLvlRatio = ownedCnt > 0 ? Math.min(1, (lvlSum / ownedCnt) / playerIndex.topBenchmark) : 0;
+      return {
+        deck: d,
+        compat: scoreDeckForServerBestMatch(d, playerIndex),
+        avgLvlRatio,
+      };
+    });
+    scored.sort((a, b) => {
+      if (b.compat !== a.compat) return b.compat - a.compat;
+      const ua = Number(a.deck?.uses || 0);
+      const ub = Number(b.deck?.uses || 0);
+      const wa = Number(a.deck?.winRate) || 0;
+      const wb = Number(b.deck?.winRate) || 0;
+      if (Math.abs(wb - wa) > 0.25) return wb - wa;
+      if (ub !== ua) return ub - ua;
+      return b.avgLvlRatio - a.avgLvlRatio;
+    });
+    return scored.map((s) => s.deck);
+  }
+  list.sort((a, b) => {
+    const aLive = a?.source === 'live-api' ? 1 : 0;
+    const bLive = b?.source === 'live-api' ? 1 : 0;
+    if (mode === 'latest') {
+      if (aLive !== bLive) return bLive - aLive;
+      const ta = Date.parse(a?.lastSeenAt || '') || 0;
+      const tb = Date.parse(b?.lastSeenAt || '') || 0;
+      if (tb !== ta) return tb - ta;
+      return (b?.uses || 0) - (a?.uses || 0);
+    }
+    if (mode === 'winrate') {
+      const aReliable = Number(a?.uses || 0) >= 4 ? 1 : 0;
+      const bReliable = Number(b?.uses || 0) >= 4 ? 1 : 0;
+      if (aReliable !== bReliable) return bReliable - aReliable;
+      const diff = (Number(b?.winRate) || 0) - (Number(a?.winRate) || 0);
+      if (Math.abs(diff) > 0.05) return diff;
+      return (b?.uses || 0) - (a?.uses || 0);
+    }
+    // popular (default)
+    if (aLive !== bLive) return bLive - aLive;
+    const ua = Number(a?.uses || 0);
+    const ub = Number(b?.uses || 0);
+    if (ub !== ua) return ub - ua;
+    return (Number(b?.winRate) || 0) - (Number(a?.winRate) || 0);
+  });
+  return list;
+}
+
+let metaRegionCursor = 0;
+const ROTATING_META_COUNTRIES = [
+  'US', 'DE', 'BR', 'FR', 'ES', 'GB', 'JP', 'KR',
+  'TR', 'MX', 'IT', 'NL', 'PL', 'ID', 'IN', 'AR',
+];
+
+function buildLivePoolDecks(indexes, { competitiveOnly = true } = {}) {
+  const pool = readStore('meta_decks_pool', META_POOL_FILE, []);
+  const nowMs = Date.now();
+  const validPool = Array.isArray(pool)
+    ? pool.filter(
+        (p) =>
+          p &&
+          p.sig &&
+          !isStaleMetaPoolEntry(p, nowMs) &&
+          ((Array.isArray(p.cardIds) && p.cardIds.length === 8) ||
+            (Array.isArray(p.cards) && p.cards.length === 8))
+      )
+    : [];
+  const MIN_META_USES = 4;
+  let establishedPool = validPool.filter((p) => getDecayedMetaUses(p, nowMs) >= MIN_META_USES);
+  if (establishedPool.length < 24) {
+    const twoPlus = validPool.filter((p) => getDecayedMetaUses(p, nowMs) >= 2);
+    if (twoPlus.length > establishedPool.length) establishedPool = twoPlus;
+  }
+  if (establishedPool.length === 0) {
+    establishedPool = validPool;
+  }
+  establishedPool.sort((a, b) => getDecayedMetaUses(b, nowMs) - getDecayedMetaUses(a, nowMs));
+  const totalUses = Math.max(
+    1,
+    establishedPool.reduce((s, d) => s + Math.max(0.5, getDecayedMetaUses(d, nowMs)), 0)
+  );
+  const allLiveDecks = establishedPool.map((entry) => poolEntryToApiDeck(entry, totalUses, indexes));
+  if (!competitiveOnly) {
+    return { decks: allLiveDecks };
+  }
+  const competitiveLive = allLiveDecks.filter(
+    (d) =>
+      Number(d.arenaNum || 0) >= 15 &&
+      Array.isArray(d.cards) &&
+      d.cards.some((c) => Boolean(c?.evo || c?.hero))
+  );
+  return { decks: competitiveLive.length >= 12 ? competitiveLive : allLiveDecks };
+}
+
+async function computeLiveMetaDecksFromApi(apiKey) {
+  await ensureOfficialCardsCache(apiKey);
+  const indexes = getOfficialCardIndexes();
+  const curatedAll = ARENA_FALLBACK_PRESETS.slice()
+    .reverse()
+    .filter((p) => Number(p.maxArena || 0) >= 16)
+    .map((p, idx) => hydrateCuratedDeckItem(p, p.maxArena, idx))
+    .filter((d) => Array.isArray(d.cards) && d.cards.some((c) => Boolean(c?.evo || c?.hero)));
+
+  const readMergedPoolResponse = (liveBattleCount = 0, forceCuratedSource = false) => {
+    const { decks: liveDecks } = buildLivePoolDecks(indexes, { competitiveOnly: true });
+    const seenSigs = new Set(liveDecks.map((d) => d.sig));
+    const merged = [...liveDecks];
+    curatedAll.forEach((fallbackDeck) => {
+      const sig = fallbackDeck.cards.map((c) => c.id).sort((a, b) => a - b).join(':');
+      if (!seenSigs.has(sig)) {
+        seenSigs.add(sig);
+        merged.push(fallbackDeck);
+      }
+    });
+    return {
+      ts: Date.now(),
+      decks: merged,
+      source: !forceCuratedSource && liveDecks.length > 0 ? 'live-api' : 'curated-fallback',
+      liveBattleCount,
+      updatedAt: new Date().toISOString(),
+    };
+  };
+
+  if (!apiKey) {
+    return readMergedPoolResponse(0, true);
+  }
+
+  let sampleTags = [];
+  const pickRandomTags = (items = [], maxTake = 16) => {
+    const tags = (Array.isArray(items) ? items : []).map((p) => p?.tag).filter(Boolean);
+    return [...tags].sort(() => Math.random() - 0.5).slice(0, maxTake);
+  };
+  const collectTagsFromLocation = async (locId, maxTake, fetchLimit = 50) => {
+    let lbRes = await fetchFromSupercell(`/locations/${locId}/pathoflegend/players?limit=${fetchLimit}`, apiKey);
+    if (lbRes.status !== 200 || !Array.isArray(lbRes.data?.items) || lbRes.data.items.length === 0) {
+      lbRes = await fetchFromSupercell(`/locations/${locId}/rankings/players?limit=${fetchLimit}`, apiKey);
+    }
+    if (lbRes.status === 200 && Array.isArray(lbRes.data?.items)) {
+      return pickRandomTags(lbRes.data.items, maxTake);
+    }
+    return [];
+  };
+
+  const globalLbCached = getTimedCache(leaderboardCache, 'player:global', LEADERBOARD_CACHE_TTL_MS);
+  if (Array.isArray(globalLbCached?.items) && globalLbCached.items.length >= 30) {
+    sampleTags.push(...pickRandomTags(globalLbCached.items, 20));
+  } else {
+    sampleTags.push(...(await collectTagsFromLocation('global', 20, 120)));
+  }
+
+  // Önbellekteki diğer bölgesel liderlik tablolarından da oyuncu tag'lerini dahil et (sıfır ekstra API maliyeti)
+  for (const [cacheKey, cacheEntry] of leaderboardCache.entries()) {
+    if (
+      typeof cacheKey === 'string' &&
+      cacheKey.startsWith('player:') &&
+      cacheKey !== 'player:global' &&
+      Array.isArray(cacheEntry?.data?.items) &&
+      cacheEntry.data.items.length > 0
+    ) {
+      sampleTags.push(...pickRandomTags(cacheEntry.data.items, 3));
+    }
+  }
+
+  // Dönüşümlü (rotating) bölge taraması ile her turda farklı ülkelerden oyuncu topla (rate limit korumalı)
+  try {
+    const locations = await getOfficialLocations(apiKey);
+    const countryLocMap = new Map();
+    locations.forEach((l) => {
+      const cc = String(l?.countryCode || '').toUpperCase();
+      if (ROTATING_META_COUNTRIES.includes(cc) && !countryLocMap.has(cc)) {
+        countryLocMap.set(cc, String(l.id));
+      }
+    });
+    const orderedIds = ROTATING_META_COUNTRIES.map((cc) => countryLocMap.get(cc)).filter(Boolean);
+    if (orderedIds.length > 0) {
+      const picked = [];
+      for (let i = 0; i < Math.min(6, orderedIds.length); i += 1) {
+        picked.push(orderedIds[(metaRegionCursor + i) % orderedIds.length]);
+      }
+      metaRegionCursor = (metaRegionCursor + 6) % orderedIds.length;
+      const regTags = await Promise.all(picked.map((rid) => collectTagsFromLocation(rid, 4, 50)));
+      regTags.forEach((arr) => sampleTags.push(...arr));
+    }
+  } catch (e) { logServerNonFatal('server', e); }
+
+  sampleTags = Array.from(new Set(sampleTags)).slice(0, 44);
+
+  // Eğer sezon sıfırlaması vb. nedeniyle canlı liderlik tabloları boş dönerse en son sezon sıralaması + en iyi klan üyelerinden yedek tag topla
+  if (sampleTags.length < 12) {
+    try {
+      const seasonsRes = await fetchFromSupercell('/locations/global/seasons', apiKey);
+      const seasonsList = Array.isArray(seasonsRes?.data?.items) ? seasonsRes.data.items : [];
+      const latestSeason = seasonsList[seasonsList.length - 1]?.id;
+      if (latestSeason) {
+        const sRank = await fetchFromSupercell(
+          `/locations/global/seasons/${encodeURIComponent(latestSeason)}/rankings/players?limit=60`,
+          apiKey
+        );
+        if (sRank.status === 200 && Array.isArray(sRank.data?.items)) {
+          sampleTags.push(...pickRandomTags(sRank.data.items, 24));
+        }
+      }
+      if (sampleTags.length < 16) {
+        const clansRes = await fetchFromSupercell('/clans?minMembers=45&minScore=80000&limit=8', apiKey);
+        const clans = Array.isArray(clansRes?.data?.items) ? clansRes.data.items : [];
+        for (const cl of clans.slice(0, 3)) {
+          if (!cl?.tag) continue;
+          const mRes = await fetchFromSupercell(`/clans/${encodeURIComponent(cl.tag)}/members?limit=25`, apiKey);
+          if (mRes.status === 200 && Array.isArray(mRes.data?.items)) {
+            sampleTags.push(...pickRandomTags(mRes.data.items, 10));
+          }
+        }
+      }
+      sampleTags = Array.from(new Set(sampleTags)).slice(0, 44);
+    } catch (e) { logServerNonFatal('server', e); }
+  }
+
+  const collectedBattles = [];
+  for (let i = 0; i < sampleTags.length; i += 4) {
+    const batch = sampleTags.slice(i, i + 4);
+    const logs = await Promise.all(
+      batch.map((tag) =>
+        fetchFromSupercell(`/players/${encodeURIComponent(tag)}/battlelog`, apiKey, { maxRetries: 1 })
+          .catch(() => ({ status: 0, data: [] }))
+      )
+    );
+    logs.forEach((res) => {
+      if (res?.status === 200 && Array.isArray(res.data)) {
+        collectedBattles.push(...res.data);
+      }
+    });
+    if (i + 4 < sampleTags.length) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+
+  harvestBattlesIntoMetaPool(collectedBattles, indexes);
+  return readMergedPoolResponse(collectedBattles.length, false);
+}
+
+async function getMetaDecksData(apiKey, forceRefresh = false) {
+  if (
+    !forceRefresh &&
+    cachedMetaEngine &&
+    Array.isArray(cachedMetaEngine.decks) &&
+    cachedMetaEngine.decks.length > 0 &&
+    Date.now() - cachedMetaEngine.ts < META_ENGINE_TTL_MS
+  ) {
+    return cachedMetaEngine;
+  }
+  if (!metaEngineInFlight) {
+    metaEngineInFlight = computeLiveMetaDecksFromApi(apiKey)
+      .then((res) => {
+        cachedMetaEngine = res;
+        return res;
+      })
+      .finally(() => {
+        metaEngineInFlight = null;
+      });
+  }
+  return metaEngineInFlight;
+}
+
+function summarizeDeckRatings(voterKey) {
+  const store = readStore('deck_ratings', DECK_RATINGS_FILE, {});
+  const summaries = {};
+  const topRated = [];
+  Object.entries(store).forEach(([deckId, record]) => {
+    const votesObj = record?.votes || {};
+    const values = Object.values(votesObj).filter((v) => v >= 1 && v <= 5);
+    const voteCount = values.length;
+    if (voteCount === 0) return;
+    const sum = values.reduce((a, b) => a + b, 0);
+    const avgRating = Number((sum / voteCount).toFixed(1));
+    const userVote = voterKey && votesObj[voterKey] ? votesObj[voterKey] : 0;
+    summaries[deckId] = { avgRating, voteCount, userVote };
+    if (record.deck) {
+      topRated.push({
+        ...record.deck,
+        id: deckId,
+        avgRating,
+        voteCount,
+        userVote,
+        scoreRank: avgRating * 100 + Math.min(voteCount, 25) * 3,
+      });
+    }
+  });
+  topRated.sort((a, b) => b.scoreRank - a.scoreRank || b.voteCount - a.voteCount);
+  return { summaries, topRated };
+}
+
 const server = http.createServer(async (req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const { hasOrigin, allowedOrigin } = resolveAllowedCorsOrigin(req);
+  res.setHeader('Vary', 'Origin');
+  if (allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
@@ -603,12 +2622,16 @@ const server = http.createServer(async (req, res) => {
   );
 
   if (req.method === 'OPTIONS') {
+    if (hasOrigin && !allowedOrigin) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'CORS_ORIGIN_FORBIDDEN' }));
+    }
     res.writeHead(204);
     return res.end();
   }
 
   const url = new URL(req.url, `http://localhost:${PORT}`);
-  const customKey = req.headers['x-cr-api-key'] || SUPERCELL_API_KEY;
+  const customKey = SUPERCELL_API_KEY;
 
   // GİZLİLİK POLİTİKASI SAYFASI (/privacy)
   if (url.pathname === '/privacy' || url.pathname === '/privacy-policy') {
@@ -618,9 +2641,64 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end(html);
       }
-    } catch (e) {}
+    } catch (e) { logServerNonFatal('server', e); }
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('Royale HUB: Decks & Stats Privacy Policy');
+  }
+
+  // HESAP VE VERİ SİLME WEB SAYFASI (/delete-account — Google Play Data Deletion)
+  if (url.pathname === '/delete-account' || url.pathname === '/account-delete') {
+    if (req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(renderDeleteAccountHtml());
+    }
+    if (req.method === 'POST') {
+      if (isRateLimited(req, 'web_delete_account', 10, 5 * 60 * 1000)) {
+        res.writeHead(429, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(
+          renderDeleteAccountHtml(
+            'Çok fazla deneme yapıldı. Lütfen birkaç dakika sonra tekrar deneyin. / Too many attempts, try again later.',
+            true
+          )
+        );
+      }
+      try {
+        const rawBody = await readRawPostBody(req, { maxBytes: 20000, timeoutMs: 10000 });
+        let email = '';
+        let password = '';
+        if (String(req.headers['content-type'] || '').includes('application/json')) {
+          const parsed = JSON.parse(rawBody || '{}');
+          email = String(parsed.email || '').trim().toLowerCase();
+          password = String(parsed.password || '');
+        } else {
+          const params = new URLSearchParams(rawBody);
+          email = String(params.get('email') || '').trim().toLowerCase();
+          password = String(params.get('password') || '');
+        }
+        const users = readStore('auth_users', USERS_FILE, []);
+        const found = users.find((u) => u.email === email);
+        if (!found || !(await verifyPinAsync(password, found.salt, found.passwordHash))) {
+          res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
+          return res.end(
+            renderDeleteAccountHtml(
+              'E-posta veya şifre hatalı. / Invalid email or password.',
+              true
+            )
+          );
+        }
+        await deleteUserAccountAndData(found.userId);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(
+          renderDeleteAccountHtml(
+            '✅ Hesabınız, oturumlarınız, sohbet mesajlarınız ve paylaştığınız desteler kalıcı olarak silindi. / Your account and associated data have been permanently deleted.',
+            false
+          )
+        );
+      } catch (e) {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(renderDeleteAccountHtml('Geçersiz istek. / Bad request.', true));
+      }
+    }
   }
 
   // BULUT SAĞLIK KONTROLÜ (/health)
@@ -699,7 +2777,7 @@ const server = http.createServer(async (req, res) => {
       const email = String(parsed.email || '').trim().toLowerCase();
       const password = String(parsed.password || '');
       const recoveryAnswer = String(parsed.recoveryAnswer || '').trim().toLowerCase();
-      let optTag = String(parsed.tag || '').trim().toUpperCase().replace(/^O/, '0');
+      let optTag = String(parsed.tag || '').trim().toUpperCase().replace(/O/g, '0');
 
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -733,8 +2811,15 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: 'TAG_RESERVED' }));
       }
 
+      const customHandle = sanitizeChatText(parsed.username || parsed.nickname || '', 24);
+      if (customHandle.length < 3) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'USERNAME_TOO_SHORT' }));
+      }
+      const isVerifiedOwner = isUserAdmin({ email, tag: optTag });
+
       let crMeta = { tag: optTag, trophies: null, clanName: null };
-      let crPlayerName = optTag;
+      let accountName = customHandle;
       try {
         const scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey);
         if (scRes.status === 404) {
@@ -747,22 +2832,29 @@ const server = http.createServer(async (req, res) => {
             trophies: typeof scRes.data.trophies === 'number' ? scRes.data.trophies : null,
             clanName: scRes.data.clan?.name || null,
           };
-          if (scRes.data.name) {
-            crPlayerName = sanitizeChatText(scRes.data.name, 24) || scRes.data.tag;
+          if (isVerifiedOwner && scRes.data.name) {
+            accountName = sanitizeChatText(scRes.data.name, 24) || accountName;
           }
         }
-      } catch (e) {}
+      } catch (e) { logServerNonFatal('server', e); }
 
       const salt = crypto.randomBytes(16).toString('hex');
       const userId = 'u-' + crypto.randomBytes(8).toString('hex');
+      const tagVerified = isUserAdmin({ email, tag: crMeta.tag });
+      const [passwordHash, recoveryHash] = await Promise.all([
+        hashPinAsync(password, salt),
+        hashPinAsync(recoveryAnswer, salt),
+      ]);
       const newRecord = {
         userId,
         email,
-        username: crPlayerName,
+        username: accountName,
         salt,
-        passwordHash: hashPin(password, salt),
-        recoveryHash: hashPin(recoveryAnswer, salt),
+        passwordHash,
+        recoveryHash,
         ...crMeta,
+        trackedTag: crMeta.tag,
+        tagVerified,
         createdAt: new Date().toISOString(),
       };
       users.push(newRecord);
@@ -771,10 +2863,12 @@ const server = http.createServer(async (req, res) => {
       const user = {
         userId,
         authType: 'cr',
-        displayName: crPlayerName,
+        displayName: accountName,
         email,
         ...crMeta,
-        isAdmin: isUserAdmin({ email, tag: crMeta.tag }),
+        trackedTag: crMeta.tag,
+        tagVerified,
+        isAdmin: tagVerified,
       };
       const token = createSession(user);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -797,7 +2891,7 @@ const server = http.createServer(async (req, res) => {
       const password = String(parsed.password || '');
       const users = [...readStore('auth_users', USERS_FILE, [])];
       const idx = users.findIndex((u) => u.email === email);
-      if (idx < 0 || !verifyPin(password, users[idx].salt, users[idx].passwordHash)) {
+      if (idx < 0 || !(await verifyPinAsync(password, users[idx].salt, users[idx].passwordHash))) {
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'INVALID_CREDENTIALS' }));
       }
@@ -807,11 +2901,12 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'ACCOUNT_BANNED' }));
       }
+      const tagVerified = Boolean(found.tagVerified || isUserAdmin(found));
       if (found.tag) {
         try {
           const scRes = await fetchFromSupercell(`/players/${encodeURIComponent(found.tag)}`, customKey);
           if (scRes.status === 200 && scRes.data?.tag) {
-            if (scRes.data.name) {
+            if (tagVerified && scRes.data.name) {
               found.username = sanitizeChatText(scRes.data.name, 24) || found.username;
             }
             found.trophies = typeof scRes.data.trophies === 'number' ? scRes.data.trophies : found.trophies;
@@ -819,7 +2914,7 @@ const server = http.createServer(async (req, res) => {
             users[idx] = found;
             writeStore('auth_users', USERS_FILE, users);
           }
-        } catch (e) {}
+        } catch (e) { logServerNonFatal('server', e); }
       }
 
       const user = {
@@ -828,8 +2923,11 @@ const server = http.createServer(async (req, res) => {
         displayName: found.username,
         email: found.email,
         tag: found.tag || null,
+        trackedTag: found.tag || null,
+        tagVerified,
         trophies: typeof found.trophies === 'number' ? found.trophies : null,
         clanName: found.clanName || null,
+        blockedAuthors: Array.isArray(found.blockedAuthors) ? found.blockedAuthors : [],
         isAdmin: isUserAdmin(found),
       };
       const token = createSession(user);
@@ -864,14 +2962,27 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: 'ACCOUNT_NOT_FOUND' }));
       }
       const found = users[idx];
-      if (!found.recoveryHash || !verifyPin(recoveryAnswer, found.salt, found.recoveryHash)) {
+      if (!found.recoveryHash || !(await verifyPinAsync(recoveryAnswer, found.salt, found.recoveryHash))) {
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'WRONG_RECOVERY' }));
       }
 
-      found.passwordHash = hashPin(newPassword, found.salt);
+      found.passwordHash = await hashPinAsync(newPassword, found.salt);
       users[idx] = found;
       writeStore('auth_users', USERS_FILE, users);
+      const sessions = readStore('auth_sessions', SESSIONS_FILE, {});
+      const cleanedSessions = {};
+      let invalidated = 0;
+      for (const [tok, sess] of Object.entries(sessions || {})) {
+        if (sess && sess.userId === found.userId) {
+          invalidated += 1;
+        } else {
+          cleanedSessions[tok] = sess;
+        }
+      }
+      if (invalidated > 0) {
+        writeStore('auth_sessions', SESSIONS_FILE, cleanedSessions);
+      }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ ok: true }));
     } catch (e) {
@@ -880,20 +2991,29 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 4) PROFİLE CLASH ROYALE #TAG ROZETİ BAĞLA (/api/auth/link-tag)
+  // 4) PROFİLE CLASH ROYALE #TAG ROZETİ BAĞLA (/api/auth/link-tag) - Non-exclusive profil takibi
   if (url.pathname === '/api/auth/link-tag' && req.method === 'POST') {
     const authUser = getAuthUserFromRequest(req);
     if (!authUser) {
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'UNAUTHORIZED' }));
     }
+    if (isRateLimited(req, 'auth_link_tag', 20, 60 * 1000, authUser)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
     try {
       const parsed = await readPostBody(req);
-      let optTag = String(parsed.tag || '').trim().toUpperCase().replace(/^O/, '0');
-      let crMeta = { tag: null, trophies: null, clanName: null };
+      let optTag = String(parsed.tag || '').trim().toUpperCase().replace(/O/g, '0');
+      let crMeta = { tag: null, trackedTag: null, tagVerified: false, trophies: null, clanName: null };
 
       if (optTag) {
         if (!optTag.startsWith('#')) optTag = `#${optTag}`;
+        if (!/^#[0-9A-Z]{3,14}$/.test(optTag)) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'INVALID_CR_TAG' }));
+        }
+        const isVerifiedOwner = isUserAdmin({ email: authUser.email, tag: optTag });
         if (
           ADMIN_TAGS.includes(optTag) &&
           !ADMIN_EMAILS.includes(String(authUser.email || '').trim().toLowerCase())
@@ -902,19 +3022,30 @@ const server = http.createServer(async (req, res) => {
           return res.end(JSON.stringify({ error: 'TAG_RESERVED' }));
         }
         const scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey);
+        if (scRes.status === 404) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'TAG_NOT_FOUND' }));
+        }
         if (scRes.status === 200 && scRes.data?.tag) {
           const cleanCrName = scRes.data.name
             ? sanitizeChatText(scRes.data.name, 24)
             : null;
           crMeta = {
             tag: scRes.data.tag,
+            trackedTag: scRes.data.tag,
+            tagVerified: isVerifiedOwner,
             trophies: typeof scRes.data.trophies === 'number' ? scRes.data.trophies : null,
             clanName: scRes.data.clan?.name || null,
-            ...(cleanCrName ? { username: cleanCrName, displayName: cleanCrName } : {}),
+            ...(isVerifiedOwner && cleanCrName ? { username: cleanCrName, displayName: cleanCrName } : {}),
           };
         } else {
-          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify({ error: 'TAG_NOT_FOUND' }));
+          crMeta = {
+            tag: optTag,
+            trackedTag: optTag,
+            tagVerified: isVerifiedOwner,
+            trophies: null,
+            clanName: null,
+          };
         }
       }
 
@@ -929,6 +3060,7 @@ const server = http.createServer(async (req, res) => {
         ...authUser,
         authType: crMeta.tag ? 'cr' : 'email',
         ...crMeta,
+        isAdmin: isUserAdmin({ email: authUser.email, tag: crMeta.tag }),
       };
       const sessions = { ...readStore('auth_sessions', SESSIONS_FILE, {}) };
       Object.keys(sessions).forEach((tok) => {
@@ -977,40 +3109,59 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'UNAUTHORIZED' }));
     }
-    // 1. Kullanıcı kaydını kalıcı sil
-    const users = readStore('auth_users', USERS_FILE, []).filter(
-      (u) => u.userId !== user.userId
-    );
-    writeStore('auth_users', USERS_FILE, users);
-
-    // 2. Aktif oturumları ve canlı aktiflik kaydını sil
-    const sessions = { ...readStore('auth_sessions', SESSIONS_FILE, {}) };
-    Object.keys(sessions).forEach((tok) => {
-      if (sessions[tok]?.userId === user.userId) {
-        delete sessions[tok];
-      }
-    });
-    writeStore('auth_sessions', SESSIONS_FILE, sessions);
-    activePresenceMap.delete(user.userId);
-
-    // 3. Kullanıcının küresel sohbet mesajlarını ve paylaştığı desteleri kalıcı sil
-    const chatList = readStore('global_chat', GLOBAL_CHAT_FILE, []).filter(
-      (m) => m.userId !== user.userId
-    );
-    writeStore('global_chat', GLOBAL_CHAT_FILE, chatList);
-
-    const shareList = readStore('deck_shares', DECK_SHARES_FILE, getDefaultDeckShares()).filter(
-      (d) => d.userId !== user.userId
-    );
-    writeStore('deck_shares', DECK_SHARES_FILE, shareList);
+    await deleteUserAccountAndData(user.userId);
 
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({ ok: true, deleted: true }));
   }
 
+  if (url.pathname === '/api/auth/block-author' && req.method === 'POST') {
+    const user = getAuthUserFromRequest(req);
+    if (!user) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'UNAUTHORIZED' }));
+    }
+    if (isRateLimited(req, 'block_author', 30, 60 * 1000, user)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED', message: 'Çok fazla istek gönderildi.' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const action = parsed.action === 'unblock' ? 'unblock' : 'block';
+      const targetKey = String(parsed.authorKey || parsed.author || '').trim().slice(0, 80);
+      if (!targetKey) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'INVALID_AUTHOR' }));
+      }
+      const users = [...readStore('auth_users', USERS_FILE, [])];
+      const idx = users.findIndex((u) => u.userId === user.userId);
+      let nextList = Array.isArray(users[idx]?.blockedAuthors) ? [...users[idx].blockedAuthors] : [];
+      if (action === 'unblock') {
+        nextList = nextList.filter((x) => x !== targetKey);
+      } else if (!nextList.includes(targetKey)) {
+        nextList.push(targetKey);
+      }
+      nextList = nextList.slice(-100);
+      if (idx >= 0) {
+        users[idx] = { ...users[idx], blockedAuthors: nextList };
+        writeStore('auth_users', USERS_FILE, users);
+      }
+      writeUserPrefs(user.userId, { blockedAuthors: nextList });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true, blockedAuthors: nextList }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
+  }
+
   // 3) CANLI AKTİFLİK NABZI (/api/presence/ping)
   if (url.pathname === '/api/presence/ping' && req.method === 'POST') {
     const user = getAuthUserFromRequest(req);
+    if (isRateLimited(req, 'presence_ping', 30, 60 * 1000, user)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(
       JSON.stringify({
@@ -1021,15 +3172,22 @@ const server = http.createServer(async (req, res) => {
     );
   }
 
-  // 4) CLASH OF CLANS TARZI KÜRESEL SOHBET (/api/global-chat)
+  // 4) CLASH OF CLANS TARZI KÜRESEL SOHBET (/api/global-chat — Global Oda)
   if (url.pathname === '/api/global-chat') {
+    const VALID_CHAT_ROOMS = new Set(['global']);
+    const normalizeChatRoom = () => 'global';
     getAuthUserFromRequest(req);
     const chatMessages = readStore('global_chat', GLOBAL_CHAT_FILE, []);
     if (req.method === 'GET') {
-      const visible = chatMessages.slice(0, 60);
+      const targetRoom = normalizeChatRoom(url.searchParams.get('room'));
+      const visible = chatMessages
+        .filter((m) => (m && m.room ? normalizeChatRoom(m.room) : 'global') === targetRoom)
+        .slice(0, 60)
+        .map(({ reportedBy, ...safeMsg }) => safeMsg);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(
         JSON.stringify({
+          room: targetRoom,
           onlineUsers: getOnlineUsers(),
           messages: visible,
         })
@@ -1041,31 +3199,48 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
       }
+      if (isRateLimited(req, 'global_chat_post', 12, 60 * 1000, user)) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(
+          JSON.stringify({
+            error: 'RATE_LIMITED',
+            message: 'Çok hızlı mesaj gönderiyorsun. Lütfen biraz bekle.',
+          })
+        );
+      }
       try {
         const parsed = await readPostBody(req);
         const cleanText = sanitizeChatText(parsed.text, 240);
+        const room = normalizeChatRoom(parsed.room);
         if (cleanText.length < 1) {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
           return res.end(JSON.stringify({ error: 'EMPTY_MESSAGE' }));
         }
+        const resolvedTrophies =
+          typeof user.trophies === 'number' && Number.isFinite(user.trophies)
+            ? user.trophies
+            : null;
         const newMsg = {
           id: 'gc-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
           userId: user.userId,
           authType: user.tag ? 'cr' : 'email',
           author: user.displayName,
           tag: user.tag || null,
-          trophies: typeof user.trophies === 'number' ? user.trophies : null,
+          trackedTag: user.trackedTag || user.tag || null,
+          tagVerified: Boolean(user.tagVerified),
+          trophies: resolvedTrophies,
           clanName: user.clanName || null,
           isAdmin: Boolean(user.isAdmin || isUserAdmin(user)),
+          room,
           text: cleanText,
           createdAt: new Date().toISOString(),
           reports: 0,
         };
-        const updated = [newMsg, ...chatMessages].slice(0, 120);
+        const updated = [newMsg, ...chatMessages].slice(0, 240);
         writeStore('global_chat', GLOBAL_CHAT_FILE, updated);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(
-          JSON.stringify({ ok: true, message: newMsg, onlineUsers: getOnlineUsers() })
+          JSON.stringify({ ok: true, room, message: newMsg, onlineUsers: getOnlineUsers() })
         );
       } catch (e) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1077,6 +3252,15 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/global-chat/report' && req.method === 'POST') {
     try {
       const reporter = getAuthUserFromRequest(req);
+      if (isRateLimited(req, 'chat_report_post', 10, 5 * 60 * 1000, reporter)) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(
+          JSON.stringify({
+            error: 'RATE_LIMITED',
+            message: 'Çok fazla şikayet gönderildi. Lütfen birkaç dakika bekle.',
+          })
+        );
+      }
       const parsed = await readPostBody(req);
       const reason = sanitizeChatText(parsed.reason || '', 300);
       if (reason.length < 3) {
@@ -1088,14 +3272,16 @@ const server = http.createServer(async (req, res) => {
         String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'anon');
       const chatMessages = [...readStore('global_chat', GLOBAL_CHAT_FILE, [])];
       const target = chatMessages.find((m) => m.id === parsed.messageId);
-      if (target) {
-        const reportedBy = Array.isArray(target.reportedBy) ? target.reportedBy : [];
-        if (!reportedBy.includes(reporterKey)) {
-          reportedBy.push(reporterKey);
-          target.reportedBy = reportedBy;
-          target.reports = reportedBy.length;
-          writeStore('global_chat', GLOBAL_CHAT_FILE, chatMessages);
-        }
+      if (!target) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'NOT_FOUND' }));
+      }
+      const reportedBy = Array.isArray(target.reportedBy) ? target.reportedBy : [];
+      if (!reportedBy.includes(reporterKey)) {
+        reportedBy.push(reporterKey);
+        target.reportedBy = reportedBy;
+        target.reports = reportedBy.length;
+        writeStore('global_chat', GLOBAL_CHAT_FILE, chatMessages);
       }
       const adminReports = [...readStore('admin_reports', ADMIN_REPORTS_FILE, [])];
       adminReports.unshift({
@@ -1126,7 +3312,11 @@ const server = http.createServer(async (req, res) => {
     getAuthUserFromRequest(req);
     const shares = readStore('deck_shares', DECK_SHARES_FILE, getDefaultDeckShares());
     if (req.method === 'GET') {
-      const visible = shares.slice(0, 60);
+      const visible = shares.slice(0, 60).map(({ likedBy, dislikedBy, reportedBy, ...d }) => ({
+        ...d,
+        evoIds: Array.isArray(d.evoIds) ? d.evoIds : [],
+        heroIds: Array.isArray(d.heroIds) ? d.heroIds : [],
+      }));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ items: visible }));
     }
@@ -1135,6 +3325,15 @@ const server = http.createServer(async (req, res) => {
       if (!user) {
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+      }
+      if (isRateLimited(req, 'deck_shares_post', 5, 5 * 60 * 1000, user)) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(
+          JSON.stringify({
+            error: 'RATE_LIMITED',
+            message: 'Çok sık deste paylaştın. Lütfen birkaç dakika bekle.',
+          })
+        );
       }
       try {
         const parsed = await readPostBody(req);
@@ -1151,29 +3350,86 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
           return res.end(JSON.stringify({ error: 'DESCRIPTION_TOO_SHORT' }));
         }
+        const VALID_DECK_MODE_TAGS = new Set(['trophy', 'ranked', 'tournament', 'fun']);
+        const rawModeTag = String(parsed.modeTag || 'trophy').trim().toLowerCase();
+        const modeTag = VALID_DECK_MODE_TAGS.has(rawModeTag) ? rawModeTag : 'trophy';
+        const deckIdSet = new Set(deckIds);
+        const evoIds = Array.isArray(parsed.evoIds)
+          ? Array.from(new Set(parsed.evoIds.map((x) => Number(x)).filter((id) => deckIdSet.has(id)))).slice(0, 2)
+          : [];
+        const evoIdSet = new Set(evoIds);
+        const heroIds = Array.isArray(parsed.heroIds)
+          ? Array.from(new Set(parsed.heroIds.map((x) => Number(x)).filter((id) => deckIdSet.has(id) && !evoIdSet.has(id)))).slice(0, 1)
+          : [];
         const entry = {
           id: 'ds-' + Date.now(),
           userId: user.userId,
           author: user.displayName,
           authorTag: user.tag || null,
+          trackedTag: user.trackedTag || user.tag || null,
+          tagVerified: Boolean(user.tagVerified),
           trophies: typeof user.trophies === 'number' ? user.trophies : null,
           isAdmin: Boolean(user.isAdmin || isUserAdmin(user)),
           title,
           description,
+          modeTag,
           avgElixir: String(parsed.avgElixir || '3.8').slice(0, 6),
           deckIds,
+          evoIds,
+          heroIds,
           likes: 0,
+          dislikes: 0,
+          likedBy: [],
+          dislikedBy: [],
           createdAt: new Date().toISOString(),
           reports: 0,
         };
         const updated = [entry, ...shares].slice(0, 80);
         writeStore('deck_shares', DECK_SHARES_FILE, updated);
+        const { likedBy, dislikedBy, ...safeEntry } = entry;
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ ok: true, item: entry }));
+        return res.end(JSON.stringify({ ok: true, item: safeEntry }));
       } catch (e) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
       }
+    }
+  }
+
+  if (url.pathname === '/api/deck-shares/delete' && req.method === 'POST') {
+    const user = getAuthUserFromRequest(req);
+    if (!user) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+    }
+    if (isRateLimited(req, 'deck_share_delete', 20, 60 * 1000, user)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const deckShareId = String(parsed.deckShareId || '').trim();
+      if (!deckShareId) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'MISSING_ID' }));
+      }
+      const shares = readStore('deck_shares', DECK_SHARES_FILE, getDefaultDeckShares());
+      const target = shares.find((d) => d.id === deckShareId);
+      if (!target) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'NOT_FOUND' }));
+      }
+      if (target.userId !== user.userId && !user.isAdmin && !isUserAdmin(user)) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'FORBIDDEN' }));
+      }
+      const updated = shares.filter((d) => d.id !== deckShareId);
+      writeStore('deck_shares', DECK_SHARES_FILE, updated);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true, id: deckShareId }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
     }
   }
 
@@ -1183,18 +3439,44 @@ const server = http.createServer(async (req, res) => {
       return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
     }
     try {
+      const voterUser = getAuthUserFromRequest(req);
       const parsed = await readPostBody(req);
-      const isUnlike = parsed.action === 'unlike';
+      const act = String(parsed.action || 'like').trim().toLowerCase();
+      const rawIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'anon').split(',')[0].trim();
+      const voterId = voterUser?.userId || String(parsed.voterId || '').trim() || `ip:${rawIp}`;
       const shares = [...readStore('deck_shares', DECK_SHARES_FILE, getDefaultDeckShares())];
       const target = shares.find((d) => d.id === parsed.deckShareId);
       if (target) {
-        target.likes = isUnlike
-          ? Math.max(0, (target.likes || 0) - 1)
-          : (target.likes || 0) + 1;
+        const likedSet = new Set(Array.isArray(target.likedBy) ? target.likedBy : []);
+        const dislikedSet = new Set(Array.isArray(target.dislikedBy) ? target.dislikedBy : []);
+        const baseLikes = Math.max(0, Number(target.likes || 0) - likedSet.size);
+        const baseDislikes = Math.max(0, Number(target.dislikes || 0) - dislikedSet.size);
+
+        if (act === 'dislike') {
+          likedSet.delete(voterId);
+          dislikedSet.add(voterId);
+        } else if (act === 'undislike') {
+          dislikedSet.delete(voterId);
+        } else if (act === 'unlike') {
+          likedSet.delete(voterId);
+        } else {
+          dislikedSet.delete(voterId);
+          likedSet.add(voterId);
+        }
+        target.likedBy = Array.from(likedSet);
+        target.dislikedBy = Array.from(dislikedSet);
+        target.likes = baseLikes + target.likedBy.length;
+        target.dislikes = baseDislikes + target.dislikedBy.length;
         writeStore('deck_shares', DECK_SHARES_FILE, shares);
       }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true, likes: target?.likes || 0, liked: !isUnlike }));
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          likes: target?.likes || 0,
+          dislikes: target?.dislikes || 0,
+        })
+      );
     } catch (e) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
@@ -1204,6 +3486,15 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/deck-shares/report' && req.method === 'POST') {
     try {
       const reporter = getAuthUserFromRequest(req);
+      if (isRateLimited(req, 'deck_report_post', 10, 5 * 60 * 1000, reporter)) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(
+          JSON.stringify({
+            error: 'RATE_LIMITED',
+            message: 'Çok fazla şikayet gönderildi. Lütfen birkaç dakika bekle.',
+          })
+        );
+      }
       const parsed = await readPostBody(req);
       const reason = sanitizeChatText(parsed.reason || '', 300);
       if (reason.length < 3) {
@@ -1215,14 +3506,16 @@ const server = http.createServer(async (req, res) => {
         String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'anon');
       const shares = [...readStore('deck_shares', DECK_SHARES_FILE, getDefaultDeckShares())];
       const target = shares.find((d) => d.id === parsed.deckShareId);
-      if (target) {
-        const reportedBy = Array.isArray(target.reportedBy) ? target.reportedBy : [];
-        if (!reportedBy.includes(reporterKey)) {
-          reportedBy.push(reporterKey);
-          target.reportedBy = reportedBy;
-          target.reports = reportedBy.length;
-          writeStore('deck_shares', DECK_SHARES_FILE, shares);
-        }
+      if (!target) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'NOT_FOUND' }));
+      }
+      const reportedBy = Array.isArray(target.reportedBy) ? target.reportedBy : [];
+      if (!reportedBy.includes(reporterKey)) {
+        reportedBy.push(reporterKey);
+        target.reportedBy = reportedBy;
+        target.reports = reportedBy.length;
+        writeStore('deck_shares', DECK_SHARES_FILE, shares);
       }
       const adminReports = [...readStore('admin_reports', ADMIN_REPORTS_FILE, [])];
       adminReports.unshift({
@@ -1246,6 +3539,90 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
     }
+  }
+
+  // 5.5) HAFİF HATA & EKRAN ANALİTİĞİ (/api/telemetry & /api/admin/telemetry)
+  if (url.pathname === '/api/telemetry' && req.method === 'POST') {
+    if (isRateLimited(req, 'telemetry_post', 40, 60 * 1000)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const rawStats = readStore('telemetry_stats', TELEMETRY_FILE, { tabViews: {}, crashes: [] });
+      const stats = {
+        tabViews: rawStats && typeof rawStats.tabViews === 'object' ? { ...rawStats.tabViews } : {},
+        crashes: Array.isArray(rawStats?.crashes) ? [...rawStats.crashes] : [],
+      };
+      const evType = String(parsed.type || '').trim();
+      if (evType === 'tab_view') {
+        const tab = String(parsed.tab || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+        if (tab) {
+          stats.tabViews[tab] = (Number(stats.tabViews[tab]) || 0) + 1;
+        }
+      } else if (evType === 'crash') {
+        stats.crashes.unshift({
+          id: 'cr-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
+          message: String(parsed.message || 'Unknown error').slice(0, 240),
+          stackSummary: String(parsed.stackSummary || '').slice(0, 500),
+          platform: String(parsed.platform || 'unknown').slice(0, 32),
+          appVersion: String(parsed.appVersion || '1.0.5').slice(0, 32),
+          createdAt: new Date().toISOString(),
+        });
+        stats.crashes = stats.crashes.slice(0, 50);
+      }
+      writeStore('telemetry_stats', TELEMETRY_FILE, stats);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
+  }
+
+  if (url.pathname === '/api/admin/telemetry' && req.method === 'GET') {
+    const admin = getAuthUserFromRequest(req);
+    if (!admin) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+    }
+    if (!isUserAdmin(admin)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'FORBIDDEN' }));
+    }
+    const rawStats = readStore('telemetry_stats', TELEMETRY_FILE, { tabViews: {}, crashes: [] });
+    const tabViews = rawStats && typeof rawStats.tabViews === 'object' ? rawStats.tabViews : {};
+    const crashes = Array.isArray(rawStats?.crashes) ? rawStats.crashes.slice(0, 50) : [];
+    const totalTabViews = Object.values(tabViews).reduce((sum, v) => sum + (Number(v) || 0), 0);
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(
+      JSON.stringify({
+        tabViews,
+        crashes,
+        totalTabViews,
+        totalCrashes: crashes.length,
+      })
+    );
+  }
+
+  if (url.pathname === '/api/admin/telemetry/clear-crashes' && req.method === 'POST') {
+    const admin = getAuthUserFromRequest(req);
+    if (!admin) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+    }
+    if (!isUserAdmin(admin)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'FORBIDDEN' }));
+    }
+    const rawStats = readStore('telemetry_stats', TELEMETRY_FILE, { tabViews: {}, crashes: [] });
+    const nextStats = {
+      tabViews: rawStats && typeof rawStats.tabViews === 'object' ? rawStats.tabViews : {},
+      crashes: [],
+    };
+    writeStore('telemetry_stats', TELEMETRY_FILE, nextStats);
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify({ ok: true, totalCrashes: 0, crashes: [] }));
   }
 
   // 5.5) YÖNETİCİYE ÖZEL ADMIN PANELİ UÇ NOKTALARI (/api/admin/*)
@@ -1322,6 +3699,43 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (url.pathname === '/api/admin/deck-shares/edit' && req.method === 'POST') {
+    const adminUser = getAuthUserFromRequest(req);
+    if (!adminUser?.isAdmin) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'ADMIN_REQUIRED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const deckShareId = String(parsed.deckShareId || '').trim();
+      const title = sanitizeChatText(parsed.title || '', 60);
+      const description = sanitizeChatText(parsed.description || '', 300);
+      if (!deckShareId || !title || description.length < 3) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'INVALID_SHARE_UPDATE' }));
+      }
+      const shares = [...readStore('deck_shares', DECK_SHARES_FILE, getDefaultDeckShares())];
+      const idx = shares.findIndex((d) => d.id === deckShareId);
+      if (idx < 0) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'NOT_FOUND' }));
+      }
+      shares[idx] = {
+        ...shares[idx],
+        title,
+        description,
+        editedByAdminAt: new Date().toISOString(),
+      };
+      writeStore('deck_shares', DECK_SHARES_FILE, shares);
+      const { likedBy, dislikedBy, reportedBy, ...safeItem } = shares[idx];
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true, item: safeItem }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
+  }
+
   if (url.pathname === '/api/admin/deck-shares/delete' && req.method === 'POST') {
     const adminUser = getAuthUserFromRequest(req);
     if (!adminUser?.isAdmin) {
@@ -1352,7 +3766,10 @@ const server = http.createServer(async (req, res) => {
       const parsed = await readPostBody(req);
       const title = String(parsed.title || '').trim().slice(0, 140);
       const summary = String(parsed.summary || '').trim().slice(0, 600);
-      const tag = String(parsed.tag || '📢 DUYURU').trim().slice(0, 40);
+      const tag = String(parsed.tag || '📢 ANNOUNCEMENT').trim().slice(0, 40);
+      const titleEn = String(parsed.titleEn || title).trim().slice(0, 140);
+      const summaryEn = String(parsed.summaryEn || summary).trim().slice(0, 600);
+      const tagEn = String(parsed.tagEn || tag).trim().slice(0, 40);
       if (title.length < 3 || summary.length < 5) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'NEWS_FIELDS_REQUIRED' }));
@@ -1362,15 +3779,15 @@ const server = http.createServer(async (req, res) => {
       const entry = {
         id: 'news-' + Date.now(),
         tag,
-        tagEn: tag,
+        tagEn,
         tagColor: '#FFB800',
         publishedAt: nowIso,
         date: new Date(nowIso).toLocaleString('tr-TR'),
         dateEn: new Date(nowIso).toLocaleString('en-US'),
         title,
-        titleEn: title,
+        titleEn,
         summary,
-        summaryEn: summary,
+        summaryEn,
         highlights: [],
         highlightsEn: [],
       };
@@ -1569,16 +3986,64 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 0) KULLANICI TERCİHLERİNİ OKU / KAYDET (/api/prefs)
-  if (url.pathname === '/api/prefs') {
-    if (req.method === 'GET') {
+  if (url.pathname === '/api/admin/users/delete' && req.method === 'POST') {
+    const adminUser = getAuthUserFromRequest(req);
+    if (!adminUser?.isAdmin) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'ADMIN_REQUIRED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const targetId = String(parsed.userId || '').trim();
+      const users = readStore('auth_users', USERS_FILE, []);
+      const target = users.find((u) => u.userId === targetId);
+      if (!target || isUserAdmin(target) || target.userId === adminUser.userId) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'CANNOT_DELETE_TARGET' }));
+      }
+      await deleteUserAccountAndData(target.userId);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify(readUserPrefs()));
+      return res.end(JSON.stringify({ ok: true, userId: target.userId }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
+  }
+
+  // 0) KULLANICI TERCİHLERİNİ OKU / KAYDET (/api/prefs — Oturuma İzole)
+  if (url.pathname === '/api/prefs') {
+    const authUser = getAuthUserFromRequest(req);
+    if (!authUser) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'UNAUTHORIZED' }));
+    }
+    if (req.method === 'GET') {
+      if (CLOUD_STORE_ENABLED) {
+        await loadCloudStoreKey(
+          getUserPrefsStoreKey(authUser.userId),
+          getUserPrefsFilePath(authUser.userId),
+          { lastTag: null, savedAccounts: [], savedDecks: [], blockedAuthors: [] }
+        );
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify(readUserPrefs(authUser.userId)));
     }
     if (req.method === 'POST') {
+      if (isRateLimited(req, 'user_prefs_post', 30, 60 * 1000, authUser)) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+      }
       try {
         const parsed = await readPostBody(req);
-        const updated = writeUserPrefs(parsed);
+        const updated = await writeUserPrefs(authUser.userId, parsed);
+        if (Array.isArray(parsed?.blockedAuthors)) {
+          const users = [...readStore('auth_users', USERS_FILE, [])];
+          const uIdx = users.findIndex((u) => u.userId === authUser.userId);
+          if (uIdx >= 0) {
+            users[uIdx] = { ...users[uIdx], blockedAuthors: updated.blockedAuthors || [] };
+            writeStore('auth_users', USERS_FILE, users);
+          }
+        }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify(updated));
       } catch (err) {
@@ -1588,417 +4053,152 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 1) TÜM RESMİ KARTLARI GETİR (/api/cards)
+  // 1) TÜM RESMİ KARTLARI GETİR (/api/cards — 24 saat TTL)
   if (url.pathname === '/api/cards') {
     try {
-      if (cachedCards) {
+      if (cachedCards && Date.now() - cachedCardsAt < CARDS_CACHE_TTL_MS) {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify(cachedCards));
       }
       const cardsRes = await fetchFromSupercell('/cards', customKey);
       if (cardsRes.status === 200 && cardsRes.data?.items) {
         cachedCards = cardsRes.data;
+        cachedCardsAt = Date.now();
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify(cardsRes.data));
+      }
+      if (cachedCards) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify(cachedCards));
       }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ items: [] }));
     } catch (error) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ items: [] }));
+      return res.end(JSON.stringify(cachedCards || { items: [] }));
     }
   }
 
-function buildFallbackArenaDecks(arenaNum) {
-  const mkCard = (slug, fallbackNameTr, fallbackNameEn, fallbackId, fallbackElixir, rarityFolder = 'common') => {
-    const cleanSlug = slug.toLowerCase();
-    const officialArr = Array.isArray(cachedCards) ? cachedCards : (cachedCards?.items || []);
-    const sc = officialArr.find(
-      (c) => String(c.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '_') === cleanSlug
-    );
-    const lc =
-      LOCAL_CARD_BY_SLUG.get(cleanSlug) ||
-      LOCAL_CARD_BY_SLUG.get(cleanSlug.replace(/_/g, ''));
-    return {
-      id: sc?.id || lc?.id || fallbackId,
-      name: lc?.name || fallbackNameTr,
-      nameEn: sc?.name || lc?.nameEn || fallbackNameEn,
-      elixir: sc?.elixirCost || lc?.elixir || fallbackElixir,
-      rarity: sc?.rarity || lc?.rarity || rarityFolder,
-      iconUrl:
-        lc?.iconUrl ||
-        sc?.iconUrls?.medium ||
-        `https://deckmelon.com/static/images/cards/edited/${rarityFolder}/${cleanSlug}.png`,
-    };
-  };
-
-  const PRESETS_BY_ARENA = {
-    0: [
-      {
-        title: 'Kraliyet Başlangıç Dev & Silahşör',
-        winRate: 58.4,
-        matches: '14.2k',
-        cards: [
-          mkCard('giant', 'Dev', 'Giant', 26000003, 5, 'rare'),
-          mkCard('musketeer', 'Silahşör', 'Musketeer', 26000014, 4, 'rare'),
-          mkCard('knight', 'Şövalye', 'Knight', 26000000, 3, 'common'),
-          mkCard('archers', 'Okçular', 'Archers', 26000001, 3, 'common'),
-          mkCard('mini_pekka', 'Mini P.E.K.K.A', 'Mini P.E.K.K.A', 26000018, 4, 'rare'),
-          mkCard('minions', 'Minyonlar', 'Minions', 26000005, 3, 'common'),
-          mkCard('fireball', 'Alev Topu', 'Fireball', 28000000, 4, 'rare'),
-          mkCard('arrows', 'Oklar', 'Arrows', 28000001, 3, 'common'),
-        ],
-      },
-      {
-        title: 'Hızlı Şövalye & Mini P.E.K.K.A Baskısı',
-        winRate: 56.9,
-        matches: '11.8k',
-        cards: [
-          mkCard('knight', 'Şövalye', 'Knight', 26000000, 3, 'common'),
-          mkCard('mini_pekka', 'Mini P.E.K.K.A', 'Mini P.E.K.K.A', 26000018, 4, 'rare'),
-          mkCard('giant', 'Dev', 'Giant', 26000003, 5, 'rare'),
-          mkCard('archers', 'Okçular', 'Archers', 26000001, 3, 'common'),
-          mkCard('musketeer', 'Silahşör', 'Musketeer', 26000014, 4, 'rare'),
-          mkCard('minions', 'Minyonlar', 'Minions', 26000005, 3, 'common'),
-          mkCard('arrows', 'Oklar', 'Arrows', 28000001, 3, 'common'),
-          mkCard('fireball', 'Alev Topu', 'Fireball', 28000000, 4, 'rare'),
-        ],
-      },
-      {
-        title: 'Hava Destekli Dev Push (Eğitim Kampı)',
-        winRate: 55.2,
-        matches: '9.4k',
-        cards: [
-          mkCard('giant', 'Dev', 'Giant', 26000003, 5, 'rare'),
-          mkCard('minions', 'Minyonlar', 'Minions', 26000005, 3, 'common'),
-          mkCard('musketeer', 'Silahşör', 'Musketeer', 26000014, 4, 'rare'),
-          mkCard('archers', 'Okçular', 'Archers', 26000001, 3, 'common'),
-          mkCard('mini_pekka', 'Mini P.E.K.K.A', 'Mini P.E.K.K.A', 26000018, 4, 'rare'),
-          mkCard('knight', 'Şövalye', 'Knight', 26000000, 3, 'common'),
-          mkCard('fireball', 'Alev Topu', 'Fireball', 28000000, 4, 'rare'),
-          mkCard('arrows', 'Oklar', 'Arrows', 28000001, 3, 'common'),
-        ],
-      },
-      {
-        title: 'Kule Savunma & Çift Büyü Eğitim Destesi',
-        winRate: 54.6,
-        matches: '7.6k',
-        cards: [
-          mkCard('mini_pekka', 'Mini P.E.K.K.A', 'Mini P.E.K.K.A', 26000018, 4, 'rare'),
-          mkCard('musketeer', 'Silahşör', 'Musketeer', 26000014, 4, 'rare'),
-          mkCard('giant', 'Dev', 'Giant', 26000003, 5, 'rare'),
-          mkCard('knight', 'Şövalye', 'Knight', 26000000, 3, 'common'),
-          mkCard('archers', 'Okçular', 'Archers', 26000001, 3, 'common'),
-          mkCard('minions', 'Minyonlar', 'Minions', 26000005, 3, 'common'),
-          mkCard('fireball', 'Alev Topu', 'Fireball', 28000000, 4, 'rare'),
-          mkCard('arrows', 'Oklar', 'Arrows', 28000001, 3, 'common'),
-        ],
-      },
-    ],
-    1: [
-      {
-        title: 'Goblin Kafesi & Dev Kontrol (1. Arena)',
-        winRate: 60.4,
-        matches: '18.5k',
-        cards: [
-          mkCard('giant', 'Dev', 'Giant', 26000003, 5, 'rare'),
-          mkCard('goblin_cage', 'Goblin Kafesi', 'Goblin Cage', 27000012, 4, 'rare'),
-          mkCard('goblins', 'Goblinler', 'Goblins', 26000002, 2, 'common'),
-          mkCard('spear_goblins', 'Mızraklı Goblinler', 'Spear Goblins', 26000019, 2, 'common'),
-          mkCard('musketeer', 'Silahşör', 'Musketeer', 26000014, 4, 'rare'),
-          mkCard('mini_pekka', 'Mini P.E.K.K.A', 'Mini P.E.K.K.A', 26000018, 4, 'rare'),
-          mkCard('fireball', 'Alev Topu', 'Fireball', 28000000, 4, 'rare'),
-          mkCard('arrows', 'Oklar', 'Arrows', 28000001, 3, 'common'),
-        ],
-      },
-      {
-        title: 'Goblin Kulübesi & Şövalye Sürü Baskısı',
-        winRate: 58.9,
-        matches: '15.3k',
-        cards: [
-          mkCard('goblin_hut', 'Goblin Kulübesi', 'Goblin Hut', 27000001, 5, 'rare'),
-          mkCard('giant', 'Dev', 'Giant', 26000003, 5, 'rare'),
-          mkCard('knight', 'Şövalye', 'Knight', 26000000, 3, 'common'),
-          mkCard('archers', 'Okçular', 'Archers', 26000001, 3, 'common'),
-          mkCard('goblins', 'Goblinler', 'Goblins', 26000002, 2, 'common'),
-          mkCard('minions', 'Minyonlar', 'Minions', 26000005, 3, 'common'),
-          mkCard('fireball', 'Alev Topu', 'Fireball', 28000000, 4, 'rare'),
-          mkCard('arrows', 'Oklar', 'Arrows', 28000001, 3, 'common'),
-        ],
-      },
-      {
-        title: 'Hızlı 3.0 Goblin & Mini P.E.K.K.A Döngüsü',
-        winRate: 57.6,
-        matches: '12.1k',
-        cards: [
-          mkCard('mini_pekka', 'Mini P.E.K.K.A', 'Mini P.E.K.K.A', 26000018, 4, 'rare'),
-          mkCard('knight', 'Şövalye', 'Knight', 26000000, 3, 'common'),
-          mkCard('goblins', 'Goblinler', 'Goblins', 26000002, 2, 'common'),
-          mkCard('spear_goblins', 'Mızraklı Goblinler', 'Spear Goblins', 26000019, 2, 'common'),
-          mkCard('goblin_cage', 'Goblin Kafesi', 'Goblin Cage', 27000012, 4, 'rare'),
-          mkCard('musketeer', 'Silahşör', 'Musketeer', 26000014, 4, 'rare'),
-          mkCard('arrows', 'Oklar', 'Arrows', 28000001, 3, 'common'),
-          mkCard('fireball', 'Alev Topu', 'Fireball', 28000000, 4, 'rare'),
-        ],
-      },
-      {
-        title: 'Dev + Goblin Ordusu Çift Kulvar',
-        winRate: 56.8,
-        matches: '10.4k',
-        cards: [
-          mkCard('giant', 'Dev', 'Giant', 26000003, 5, 'rare'),
-          mkCard('goblin_hut', 'Goblin Kulübesi', 'Goblin Hut', 27000001, 5, 'rare'),
-          mkCard('spear_goblins', 'Mızraklı Goblinler', 'Spear Goblins', 26000019, 2, 'common'),
-          mkCard('archers', 'Okçular', 'Archers', 26000001, 3, 'common'),
-          mkCard('minions', 'Minyonlar', 'Minions', 26000005, 3, 'common'),
-          mkCard('mini_pekka', 'Mini P.E.K.K.A', 'Mini P.E.K.K.A', 26000018, 4, 'rare'),
-          mkCard('fireball', 'Alev Topu', 'Fireball', 28000000, 4, 'rare'),
-          mkCard('arrows', 'Oklar', 'Arrows', 28000001, 3, 'common'),
-        ],
-      },
-    ],
-    2: [
-      {
-        title: 'Valkür + İskelet Mezar Taşı Kontrol (2. Arena)',
-        winRate: 61.2,
-        matches: '19.8k',
-        cards: [
-          mkCard('giant', 'Dev', 'Giant', 26000003, 5, 'rare'),
-          mkCard('valkyrie', 'Valkür', 'Valkyrie', 26000011, 4, 'rare'),
-          mkCard('bomber', 'Bombacı', 'Bomber', 26000013, 2, 'common'),
-          mkCard('skeletons', 'İskeletler', 'Skeletons', 26000010, 1, 'common'),
-          mkCard('tombstone', 'Mezar Taşı', 'Tombstone', 27000009, 3, 'rare'),
-          mkCard('musketeer', 'Silahşör', 'Musketeer', 26000014, 4, 'rare'),
-          mkCard('fireball', 'Alev Topu', 'Fireball', 28000000, 4, 'rare'),
-          mkCard('arrows', 'Oklar', 'Arrows', 28000001, 3, 'common'),
-        ],
-      },
-      {
-        title: 'Bombacı & Mini P.E.K.K.A Kemik Çukuru',
-        winRate: 59.5,
-        matches: '16.1k',
-        cards: [
-          mkCard('giant', 'Dev', 'Giant', 26000003, 5, 'rare'),
-          mkCard('mini_pekka', 'Mini P.E.K.K.A', 'Mini P.E.K.K.A', 26000018, 4, 'rare'),
-          mkCard('valkyrie', 'Valkür', 'Valkyrie', 26000011, 4, 'rare'),
-          mkCard('bomber', 'Bombacı', 'Bomber', 26000013, 2, 'common'),
-          mkCard('minions', 'Minyonlar', 'Minions', 26000005, 3, 'common'),
-          mkCard('skeletons', 'İskeletler', 'Skeletons', 26000010, 1, 'common'),
-          mkCard('arrows', 'Oklar', 'Arrows', 28000001, 3, 'common'),
-          mkCard('fireball', 'Alev Topu', 'Fireball', 28000000, 4, 'rare'),
-        ],
-      },
-      {
-        title: 'Hızlı İskelet Döngüsü & Valkür Savunma',
-        winRate: 58.1,
-        matches: '13.7k',
-        cards: [
-          mkCard('valkyrie', 'Valkür', 'Valkyrie', 26000011, 4, 'rare'),
-          mkCard('musketeer', 'Silahşör', 'Musketeer', 26000014, 4, 'rare'),
-          mkCard('tombstone', 'Mezar Taşı', 'Tombstone', 27000009, 3, 'rare'),
-          mkCard('bomber', 'Bombacı', 'Bomber', 26000013, 2, 'common'),
-          mkCard('skeletons', 'İskeletler', 'Skeletons', 26000010, 1, 'common'),
-          mkCard('goblins', 'Goblinler', 'Goblins', 26000002, 2, 'common'),
-          mkCard('fireball', 'Alev Topu', 'Fireball', 28000000, 4, 'rare'),
-          mkCard('arrows', 'Oklar', 'Arrows', 28000001, 3, 'common'),
-        ],
-      },
-      {
-        title: 'Goblin Kafesi + Bombacı Karşı Atak',
-        winRate: 57.4,
-        matches: '11.2k',
-        cards: [
-          mkCard('giant', 'Dev', 'Giant', 26000003, 5, 'rare'),
-          mkCard('goblin_cage', 'Goblin Kafesi', 'Goblin Cage', 27000012, 4, 'rare'),
-          mkCard('bomber', 'Bombacı', 'Bomber', 26000013, 2, 'common'),
-          mkCard('valkyrie', 'Valkür', 'Valkyrie', 26000011, 4, 'rare'),
-          mkCard('archers', 'Okçular', 'Archers', 26000001, 3, 'common'),
-          mkCard('spear_goblins', 'Mızraklı Goblinler', 'Spear Goblins', 26000019, 2, 'common'),
-          mkCard('fireball', 'Alev Topu', 'Fireball', 28000000, 4, 'rare'),
-          mkCard('arrows', 'Oklar', 'Arrows', 28000001, 3, 'common'),
-        ],
-      },
-    ],
-  };
-
-  const selected = PRESETS_BY_ARENA[arenaNum] || PRESETS_BY_ARENA[1];
-  return selected.map((d, idx) => {
-    const avg = (
-      d.cards.reduce((s, c) => s + (c.elixir || 3), 0) / d.cards.length
-    ).toFixed(1);
-    return {
-      id: `rh-api-arena-${arenaNum}-${idx + 1}`,
-      arenaNum,
-      title: d.title,
-      titleEn: d.title,
-      winRate: d.winRate,
-      matchesCount: d.matches,
-      avgElixir: avg,
-      cards: d.cards,
-    };
-  });
-}
-
-function parseDeckMelonPage(html, arenaNum, limit = 30) {
-  const cardBySlug = new Map();
-  const officialCardList = Array.isArray(cachedCards)
-    ? cachedCards
-    : Array.isArray(cachedCards?.items)
-    ? cachedCards.items
-    : [];
-  officialCardList.forEach((c) => {
-    const slug = String(c.name || '')
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '_')
-      .replace(/^_|_$/g, '');
-    cardBySlug.set(slug, c);
-    cardBySlug.set(slug.replace(/_/g, ''), c);
-  });
-  const aliasMap = {
-    log: 'the_log',
-    pekka: 'p_e_k_k_a',
-    mini_pekka: 'mini_p_e_k_k_a',
-    x_bow: 'x_bow',
-    goblin_drill: 'goblin_drill',
-    minion_giant: 'mega_minion',
-  };
-  const items = [];
-  if (!html) return items;
-  const blocks = html.split('<a href="/tr/best-decks/');
-  for (let i = 1; i < blocks.length && items.length < limit; i++) {
-    const blk = blocks[i];
-    const slugMatch = blk.match(/^([^"]+)"/);
-    const slug = slugMatch ? slugMatch[1] : '';
-    if (!slug || slug.startsWith('arena-') || slug.includes('?')) continue;
-    const endIdx = blk.indexOf('</a>');
-    const inner = endIdx > 0 ? blk.slice(0, endIdx) : blk.slice(0, 3500);
-    const imgMatches = [
-      ...inner.matchAll(
-        /src="([^"]*\/cards\/edited\/([^"]*)\/([a-z0-9_]+)\.png[^"]*)"\s+alt="([^"]+)"/gi
-      ),
-    ];
-    if (imgMatches.length < 8) continue;
-
-    const cards = imgMatches.slice(0, 8).map((m) => {
-      const folder = String(m[2] || '').toLowerCase();
-      const rawFile = m[3].toLowerCase();
-      const altTr = m[4];
-      const lookupKey = aliasMap[rawFile] || rawFile;
-      const sc =
-        cardBySlug.get(lookupKey) ||
-        cardBySlug.get(lookupKey.replace(/_/g, ''));
-      const lc =
-        LOCAL_CARD_BY_SLUG.get(rawFile) ||
-        LOCAL_CARD_BY_SLUG.get(lookupKey) ||
-        LOCAL_CARD_BY_SLUG.get(rawFile.replace(/_/g, ''));
-      const isEvo = folder.includes('evolution');
-      const isHero = folder.includes('hero');
-      return {
-        id: sc?.id || lc?.id || 26000000,
-        name: lc?.name || altTr.replace(/\s*(Evrim|Kahraman)\s*$/i, ''),
-        nameEn: sc?.name || lc?.nameEn || altTr,
-        elixir: sc?.elixirCost || lc?.elixir || 3,
-        evo: isEvo,
-        hero: isHero,
-        rarity: sc?.rarity || lc?.rarity || 'common',
-        iconUrl:
-          (isEvo ? lc?.evoIconUrl : isHero ? lc?.heroIconUrl : null) ||
-          sc?.iconUrls?.medium ||
-          lc?.iconUrl ||
-          `https://deckmelon.com/static/images/cards/edited/${folder}/${rawFile}.png`,
-      };
-    });
-    const h4Match = inner.match(/<h4[^>]*>([\s\S]*?)<\/h4>/i);
-    const h4Title = h4Match ? h4Match[1].replace(/<[^>]+>/g, '').trim() : '';
-    const wrMatch = inner.match(/%([0-9]{1,2}(?:\.[0-9])?)\s*(?:<\/span>\s*)?kazanma/i);
-    const battlesMatch = inner.match(/([0-9.,]+k?)\s*savaş/i);
-    const avg = (
-      cards.reduce((s, c) => s + (c.elixir || 3), 0) / cards.length
-    ).toFixed(1);
-    const titleClean =
-      h4Title ||
-      slug
-        .split('-')
-        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-        .join(' ');
-    items.push({
-      id: `rh-${arenaNum}-${i}-${slug}`,
-      arenaNum,
-      title: titleClean,
-      titleEn: titleClean,
-      winRate: wrMatch ? parseFloat(wrMatch[1]) : 55.0,
-      matchesCount: battlesMatch ? battlesMatch[1] : '5.2k',
-      avgElixir: avg,
-      cards,
-    });
-  }
-  // Kaynak sıralamayla birebir aynı olmaması için desteleri karıştır (Fisher-Yates)
-  for (let i = items.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [items[i], items[j]] = [items[j], items[i]];
-  }
-  return items;
-}
-
-function summarizeDeckRatings(voterKey) {
-  const store = readStore('deck_ratings', DECK_RATINGS_FILE, {});
-  const summaries = {};
-  const topRated = [];
-  Object.entries(store).forEach(([deckId, record]) => {
-    const votesObj = record?.votes || {};
-    const values = Object.values(votesObj).filter((v) => v >= 1 && v <= 5);
-    const voteCount = values.length;
-    if (voteCount === 0) return;
-    const sum = values.reduce((a, b) => a + b, 0);
-    const avgRating = Number((sum / voteCount).toFixed(1));
-    const userVote = voterKey && votesObj[voterKey] ? votesObj[voterKey] : 0;
-    summaries[deckId] = { avgRating, voteCount, userVote };
-    if (record.deck) {
-      topRated.push({
-        ...record.deck,
-        id: deckId,
-        avgRating,
-        voteCount,
-        userVote,
-        scoreRank: avgRating * 100 + Math.min(voteCount, 25) * 3,
-      });
-    }
-  });
-  topRated.sort((a, b) => b.scoreRank - a.scoreRank || b.voteCount - a.voteCount);
-  return { summaries, topRated };
-}
-
-  // 1.4) DECKMELON CANLI ARENA DESTELERİ (/api/arena-decks?arena=0..32&page=1..N) & GENEL META (/api/meta-decks?page=1..65)
+  // 1.4) ÖZGÜN META DESTE MOTORU (/api/meta-decks & /api/arena-decks — Resmi Supercell Battlelog + Kalıcı Havuz)
   if (url.pathname === '/api/meta-decks' && req.method === 'GET') {
     const pageNum = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
-    const forceRefresh = url.searchParams.get('refresh') === '1';
-    const cacheKey = `meta-p${pageNum}`;
-    const cached = arenaDecksCache.get(cacheKey);
-    if (!forceRefresh && cached && Date.now() - cached.ts < 15 * 60 * 1000) {
+    const wantsRefresh = url.searchParams.get('refresh') === '1';
+    const refreshUser = wantsRefresh ? getAuthUserFromRequest(req) : null;
+    const forceRefresh =
+      wantsRefresh &&
+      (Boolean(refreshUser?.isAdmin) || !isRateLimited(req, 'force_refresh_meta', 1, 3 * 60 * 1000, refreshUser));
+    const sortParam = String(url.searchParams.get('sort') || 'popular').trim().toLowerCase();
+    const rawPlayerTag = String(url.searchParams.get('playerTag') || '').trim().toUpperCase();
+    const cardIdsParam = String(url.searchParams.get('cardIds') || '').trim();
+    const filterCardIds = cardIdsParam
+      ? cardIdsParam.split(',').map((x) => Number(x.trim())).filter(Boolean)
+      : [];
+    const pageSize = 12;
+    try {
+      let playerIndex = null;
+      if (sortParam === 'bestforme' && rawPlayerTag) {
+        const formattedTag = rawPlayerTag.startsWith('#') ? rawPlayerTag : `#${rawPlayerTag}`;
+        let pCached = getTimedCache(playerProfileCache, formattedTag, PLAYER_CACHE_TTL_MS);
+        if (!pCached && customKey) {
+          const pRes = await fetchFromSupercell(`/players/${encodeURIComponent(formattedTag)}`, customKey);
+          if (pRes.status === 200 && Array.isArray(pRes.data?.cards)) {
+            pCached = { profile: pRes.data };
+          }
+        }
+        if (Array.isArray(pCached?.profile?.cards)) {
+          playerIndex = buildServerPlayerCardIndex(pCached.profile.cards);
+        }
+      }
+      const engineResult = await getMetaDecksData(customKey, forceRefresh);
+      const rawDecks = Array.isArray(engineResult?.decks) ? engineResult.decks : [];
+      const competitiveDecks = rawDecks.filter(
+        (d) =>
+          (d.source !== 'live-api' || Number(d.arenaNum || 0) >= 15) &&
+          Array.isArray(d.cards) &&
+          d.cards.some((c) => Boolean(c?.evo || c?.hero))
+      );
+      const baseDecks = competitiveDecks.length >= 12 ? competitiveDecks : rawDecks;
+      const minBrowseUses = sortParam === 'winrate' ? 12 : sortParam === 'bestforme' ? 6 : 8;
+      let scopedDecks = baseDecks;
+      if (filterCardIds.length === 0) {
+        const highSample = baseDecks.filter(
+          (d) => d.source !== 'live-api' || Number(d.uses || 0) >= minBrowseUses
+        );
+        if (highSample.filter((d) => d.source === 'live-api').length >= 24) {
+          scopedDecks = highSample;
+        }
+      }
+      const sortedDecks = sortMetaDecksList(scopedDecks, sortParam, playerIndex);
+      const filteredDecks =
+        filterCardIds.length > 0
+          ? sortedDecks.filter((d) => {
+              const deckIds = new Set((d.cards || []).map((c) => Number(c.id || 0)));
+              return filterCardIds.every((fid) => deckIds.has(fid));
+            })
+          : sortedDecks;
+      let finalDecks = filteredDecks;
+      if (sortParam === 'bestforme' && playerIndex) {
+        const adapted = buildPersonalized100MetaDecks(
+          filteredDecks,
+          playerIndex,
+          getOfficialCardIndexes(),
+          filterCardIds
+        );
+        if (adapted.length > 0) {
+          const adaptedSigs = new Set(adapted.map((d) => d.sig).filter(Boolean));
+          finalDecks = [...adapted, ...filteredDecks.filter((d) => !adaptedSigs.has(d.sig))];
+        }
+      }
+      const totalPages = Math.max(1, Math.ceil(finalDecks.length / pageSize));
+      const safePage = Math.min(pageNum, totalPages);
+      const start = (safePage - 1) * pageSize;
+      const items = finalDecks.slice(start, start + pageSize);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(
-        JSON.stringify({ ok: true, page: pageNum, totalPages: cached.totalPages, items: cached.items })
+        JSON.stringify({
+          ok: true,
+          page: safePage,
+          totalPages,
+          totalMatches: finalDecks.length,
+          sort: sortParam,
+          source: engineResult?.source || 'curated-fallback',
+          updatedAt: engineResult?.updatedAt || new Date().toISOString(),
+          liveBattleCount: engineResult?.liveBattleCount || 0,
+          poolSize: rawDecks.filter((d) => d.source === 'live-api').length,
+          items,
+        })
       );
-    }
-    try {
-      const targetUrl =
-        pageNum === 1
-          ? 'https://deckmelon.com/tr/best-decks'
-          : `https://deckmelon.com/tr/best-decks/page-${pageNum}`;
-      const pageRes = await fetchHttpsText(targetUrl);
-      const items = pageRes.status === 200 ? parseDeckMelonPage(pageRes.html, 'meta', 50) : [];
-      const pageNums = [...(pageRes.html || '').matchAll(/\/tr\/best-decks\/page-(\d+)/g)].map((m) =>
-        parseInt(m[1], 10)
-      );
-      const totalPages = pageNums.length > 0 ? Math.max(pageNum, ...pageNums) : Math.max(pageNum, 65);
-      if (items.length > 0) {
-        arenaDecksCache.set(cacheKey, { ts: Date.now(), totalPages, items });
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true, page: pageNum, totalPages, items }));
     } catch (e) {
+      const fallbackAll = sortMetaDecksList(
+        ARENA_FALLBACK_PRESETS.slice()
+          .reverse()
+          .filter((p) => Number(p.maxArena || 0) >= 16)
+          .map((p, idx) => hydrateCuratedDeckItem(p, p.maxArena, idx))
+          .filter((d) => Array.isArray(d.cards) && d.cards.some((c) => Boolean(c?.evo || c?.hero))),
+        sortParam
+      );
+      const filteredFallback =
+        filterCardIds.length > 0
+          ? fallbackAll.filter((d) => {
+              const deckIds = new Set((d.cards || []).map((c) => Number(c.id || 0)));
+              return filterCardIds.every((fid) => deckIds.has(fid));
+            })
+          : fallbackAll;
+      const totalPages = Math.max(1, Math.ceil(filteredFallback.length / pageSize));
+      const safePage = Math.min(pageNum, totalPages);
+      const start = (safePage - 1) * pageSize;
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true, page: pageNum, totalPages: 65, items: [] }));
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          page: safePage,
+          totalPages,
+          totalMatches: filteredFallback.length,
+          sort: sortParam,
+          source: 'curated-fallback',
+          items: filteredFallback.slice(start, start + pageSize),
+        })
+      );
     }
   }
 
@@ -2083,39 +4283,83 @@ function summarizeDeckRatings(voterKey) {
   if (url.pathname === '/api/arena-decks' && req.method === 'GET') {
     const arenaNum = Math.max(0, Math.min(32, parseInt(url.searchParams.get('arena') || '1', 10) || 0));
     const pageNum = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
-    const cacheKey = `arena-${arenaNum}-p${pageNum}`;
-    const cached = arenaDecksCache.get(cacheKey);
-    if (cached && cached.items?.length > 0 && Date.now() - cached.ts < 15 * 60 * 1000) {
+    const sortParam = String(url.searchParams.get('sort') || 'popular').trim().toLowerCase();
+    const pageSize = 8;
+    const cacheKey = `arena-${arenaNum}-p${pageNum}-s${sortParam}`;
+    const cached = getTimedCache(arenaDecksCache, cacheKey, ARENA_DECKS_TTL_MS);
+    if (cached && cached.items?.length > 0) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(
-        JSON.stringify({ ok: true, arena: arenaNum, page: pageNum, totalPages: cached.totalPages, items: cached.items })
+        JSON.stringify({
+          ok: true,
+          arena: arenaNum,
+          page: pageNum,
+          totalPages: cached.totalPages,
+          sort: sortParam,
+          source: cached.source || 'curated-fallback',
+          items: cached.items,
+        })
       );
     }
     try {
-      const targetUrl =
-        pageNum === 1
-          ? `https://deckmelon.com/tr/best-decks/arena-${arenaNum}`
-          : `https://deckmelon.com/tr/best-decks/arena-${arenaNum}/page-${pageNum}`;
-      const pageRes = await fetchHttpsText(targetUrl);
-      let items = pageRes.status === 200 ? parseDeckMelonPage(pageRes.html, arenaNum, 50) : [];
-      if (items.length === 0 && pageNum === 1) {
-        items = buildFallbackArenaDecks(arenaNum);
-      } else if (arenaNum <= 2 && pageNum === 1 && items.length < 4) {
-        items = [...items, ...buildFallbackArenaDecks(arenaNum)];
-      }
-      const pageNums = [...(pageRes.html || '').matchAll(/\/page-(\d+)/g)].map((m) =>
-        parseInt(m[1], 10)
-      );
-      const totalPages = pageNums.length > 0 ? Math.max(pageNum, ...pageNums) : pageNum;
+      const engineResult = await getMetaDecksData(customKey, false);
+      const liveAll =
+        arenaNum <= 15
+          ? buildLivePoolDecks(getOfficialCardIndexes(), { competitiveOnly: false }).decks
+          : Array.isArray(engineResult?.decks)
+          ? engineResult.decks
+          : [];
+      const exactLive = liveAll
+        .filter((d) => {
+          if (d.source !== 'live-api') return false;
+          const cardsList = Array.isArray(d.cards) ? d.cards : [];
+          if (!isDeckLegalForArenaServer(cardsList, arenaNum)) return false;
+          if (arenaNum === 0) return Number(d.arenaNum ?? -1) === 0;
+          if (arenaNum <= 15) return Number(d.arenaNum ?? -1) === arenaNum;
+          return Number(d.arenaNum ?? -1) >= 16;
+        })
+        .map((d) => ({
+          ...d,
+          arenaNum,
+          cards: enforceArenaDeckSlotsServer(d.cards, arenaNum),
+        }));
+      const curatedArena = buildFallbackArenaDecks(arenaNum);
+      const seen = new Set(exactLive.map((d) => d.cards.map((c) => c.id).sort((a, b) => a - b).join(':')));
+      const combined = [...exactLive];
+      curatedArena.forEach((d) => {
+        const sig = d.cards.map((c) => c.id).sort((a, b) => a - b).join(':');
+        if (!seen.has(sig)) {
+          seen.add(sig);
+          combined.push({ ...d, arenaNum });
+        }
+      });
+      const sortedCombined = sortMetaDecksList(combined, sortParam);
+      const totalPages = Math.max(1, Math.ceil(sortedCombined.length / pageSize));
+      const safePage = Math.min(pageNum, totalPages);
+      const start = (safePage - 1) * pageSize;
+      const items = sortedCombined.slice(start, start + pageSize);
+      const source = exactLive.length > 0 ? 'live-api' : 'curated-fallback';
       if (items.length > 0) {
-        arenaDecksCache.set(cacheKey, { ts: Date.now(), totalPages, items });
+        setTimedCache(arenaDecksCache, cacheKey, { totalPages, items, source }, 200);
       }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true, arena: arenaNum, page: pageNum, totalPages, items }));
+      return res.end(
+        JSON.stringify({ ok: true, arena: arenaNum, page: safePage, totalPages, sort: sortParam, source, items })
+      );
     } catch (e) {
-      const fallbackItems = pageNum === 1 ? buildFallbackArenaDecks(arenaNum) : [];
+      const fallbackItems = sortMetaDecksList(buildFallbackArenaDecks(arenaNum), sortParam);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true, arena: arenaNum, page: pageNum, totalPages: pageNum, items: fallbackItems }));
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          arena: arenaNum,
+          page: 1,
+          totalPages: 1,
+          sort: sortParam,
+          source: 'curated-fallback',
+          items: fallbackItems,
+        })
+      );
     }
   }
 
@@ -2196,83 +4440,19 @@ function summarizeDeckRatings(voterKey) {
         ],
       },
     ];
+    const wantsNewsRefresh = url.searchParams.get('refresh') === '1';
+    const newsRefreshUser = wantsNewsRefresh ? getAuthUserFromRequest(req) : null;
+    const forceNewsRefresh =
+      wantsNewsRefresh &&
+      (Boolean(newsRefreshUser?.isAdmin) || !isRateLimited(req, 'force_refresh_news', 2, 3 * 60 * 1000, newsRefreshUser));
     const adminOrStored = readStore('remote_news', NEWS_FILE, defaultNews);
     let liveApiItems = [];
     try {
       const nowMs = Date.now();
-      if (!global.__cachedLiveNews || nowMs - (global.__cachedLiveNewsAt || 0) > 15 * 60 * 1000) {
+      if (forceNewsRefresh || !global.__cachedLiveNews || nowMs - (global.__cachedLiveNewsAt || 0) > 15 * 60 * 1000) {
         const built = [];
 
-        // 1) Oyunun resmi "News Royale" (supercell.com/en/games/clashroyale/blog/) haberlerini çek
-        try {
-          const blogHtml = await new Promise((resolve) => {
-            const reqBlog = https.get(
-              'https://supercell.com/en/games/clashroyale/blog/',
-              {
-                headers: {
-                  'User-Agent':
-                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                  Accept: 'text/html',
-                },
-              },
-              (r) => {
-                let raw = '';
-                r.on('data', (c) => (raw += c));
-                r.on('end', () => resolve(r.statusCode === 200 ? raw : ''));
-              }
-            );
-            reqBlog.on('error', () => resolve(''));
-            reqBlog.setTimeout(10000, () => {
-              reqBlog.destroy();
-              resolve('');
-            });
-          });
-          const nextMatch = blogHtml.match(
-            /<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/
-          );
-          if (nextMatch && nextMatch[1]) {
-            const nextJson = JSON.parse(nextMatch[1]);
-            const articles = nextJson?.props?.pageProps?.articles || [];
-            articles.forEach((art, idx) => {
-              const title = String(art.title || '').trim();
-              if (!title) return;
-              const slug = String(art.linkUrl || `art-${idx}`);
-              const isRelease = slug.includes('release-notes');
-              const isEsports = slug.includes('esports');
-              built.push({
-                id: `official-${slug.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
-                tag: isRelease
-                  ? '🚀 YAMA & SEZON NOTLARI'
-                  : isEsports
-                  ? '🏆 ESPOR & TURNUVA'
-                  : '📰 RESMİ OYUN HABERİ',
-                tagEn: isRelease
-                  ? '🚀 RELEASE NOTES'
-                  : isEsports
-                  ? '🏆 ESPORTS'
-                  : '📰 OFFICIAL NEWS',
-                tagColor: isRelease ? '#FFB800' : isEsports ? '#D946EF' : '#38BDF8',
-                publishedAt: art.publishDate || new Date().toISOString(),
-                imageUrl: art.thumbnail?.imgUrl || null,
-                articleUrl: art.linkUrl
-                  ? `https://supercell.com${art.linkUrl}`
-                  : 'https://supercell.com/en/games/clashroyale/blog/',
-                title,
-                titleEn: title,
-                summary:
-                  art.descriptionForNewsArchive ||
-                  'Clash Royale resmi News Royale duyurusu.',
-                summaryEn:
-                  art.descriptionForNewsArchive ||
-                  'Official Clash Royale News Royale announcement.',
-                highlights: [],
-                highlightsEn: [],
-              });
-            });
-          }
-        } catch (blogErr) {}
-
-        // 2) Resmi Supercell Developer API (/globaltournaments, /challenges)
+        // Resmi Supercell Developer API (/globaltournaments, /challenges)
         const [gtRes, chRes] = await Promise.all([
           fetchFromSupercell('/globaltournaments', customKey).catch(() => ({ status: 0, data: null })),
           fetchFromSupercell('/challenges', customKey).catch(() => ({ status: 0, data: null })),
@@ -2336,41 +4516,64 @@ function summarizeDeckRatings(voterKey) {
       liveApiItems = [];
     }
 
-    const latestArchive = readStore('remote_news', NEWS_FILE, adminOrStored);
+    const adminFiltered = Array.isArray(adminOrStored)
+      ? adminOrStored.filter((n) => !String(n?.id || '').startsWith('official-'))
+      : adminOrStored;
+    const latestArchive = readStore('remote_news', NEWS_FILE, adminFiltered);
+    const reqLang = String(url.searchParams.get('lang') || '').trim().toLowerCase();
     const seenFinal = new Set();
     const items = [];
     for (const item of [...liveApiItems, ...latestArchive]) {
       if (!item || !item.id || seenFinal.has(item.id)) continue;
+      if (String(item.id).startsWith('official-')) continue;
       seenFinal.add(item.id);
-      items.push(item);
+      const { articleUrl: _omitUrl, ...cleanItem } = item;
+      if (reqLang && reqLang !== 'tr') {
+        items.push({
+          ...cleanItem,
+          tag: cleanItem.tagEn || cleanItem.tag,
+          date: cleanItem.dateEn || cleanItem.date,
+          title: cleanItem.titleEn || cleanItem.title,
+          summary: cleanItem.summaryEn || cleanItem.summary,
+          fullContent: cleanItem.fullContentEn || cleanItem.fullContent,
+          highlights: cleanItem.highlightsEn || cleanItem.highlights || [],
+        });
+      } else {
+        items.push(cleanItem);
+      }
     }
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({ ok: true, items, liveCount: liveApiItems.length, updatedAt: new Date().toISOString() }));
   }
 
-  // 2) CANLI KÜRESEL TURNUVA, YENİ EVRİMLER & GÜNCELLEME VERİLERİ (/api/events)
+  // 2) CANLI KÜRESEL TURNUVA, YENİ EVRİMLER & GÜNCELLEME VERİLERİ (/api/events — 2 saat TTL)
   if (url.pathname === '/api/events') {
     try {
-      if (cachedEvents) {
+      if (cachedEvents && Date.now() - cachedEventsAt < EVENTS_CACHE_TTL_MS) {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify(cachedEvents));
       }
 
+      const cardsValid = cachedCards && Date.now() - cachedCardsAt < CARDS_CACHE_TTL_MS;
       const [tournamentsRes, cardsRes] = await Promise.all([
         fetchFromSupercell('/globaltournaments', customKey),
-        cachedCards
+        cardsValid
           ? Promise.resolve({ status: 200, data: cachedCards })
           : fetchFromSupercell('/cards', customKey),
       ]);
 
-      const allCards = cardsRes.data?.items || [];
+      if (!cardsValid && cardsRes.status === 200 && cardsRes.data?.items) {
+        cachedCards = cardsRes.data;
+        cachedCardsAt = Date.now();
+      }
+      const allCards = cardsRes.data?.items || cachedCards?.items || [];
+      const isRealEvo = (c) =>
+        ((Number(c?.maxEvolutionLevel || 0) & 1) !== 0) && Boolean(c?.iconUrls?.evolutionMedium);
       const evoCards = allCards
-        .filter((c) => ((c.maxEvolutionLevel || 0) & 1) !== 0)
+        .filter(isRealEvo)
         .slice(-8)
         .reverse();
-      const totalEvolutions = allCards.filter(
-        (c) => ((c.maxEvolutionLevel || 0) & 1) !== 0
-      ).length;
+      const totalEvolutions = allCards.filter(isRealEvo).length;
       const championCards = allCards.filter((c) => c.rarity === 'champion');
 
       const payload = {
@@ -2380,119 +4583,167 @@ function summarizeDeckRatings(voterKey) {
         champions: championCards,
         totalOfficialCards: allCards.length || 123,
       };
-      if (allCards.length > 0) cachedEvents = payload;
+      if (allCards.length > 0) {
+        cachedEvents = payload;
+        cachedEventsAt = Date.now();
+      }
 
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify(payload));
     } catch (error) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(
+        JSON.stringify(
+          cachedEvents || {
+            globalTournaments: [],
+            latestEvolutions: [],
+            champions: [],
+            totalOfficialCards: 123,
+          }
+        )
+      );
+    }
+  }
+
+  // 2.5) ÜLKELER & BÖLGELER LİSTESİ (/api/locations — 24 saat TTL)
+  if (url.pathname === '/api/locations') {
+    const locations = await getOfficialLocations(customKey);
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify({ ok: true, items: locations }));
+  }
+
+  // 3) DİNAMİK ÜLKE VEYA GLOBAL LİDERLİK TABLOSU (/api/leaderboard?region=...&locationId=...&refresh=1 — 20 dk TTL)
+  if (url.pathname === '/api/leaderboard') {
+    let loc = { key: 'global', locationId: 'global', countryCode: 'global', name: 'Global' };
+    const wantsRefresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
+    const refreshUser = wantsRefresh ? getAuthUserFromRequest(req) : null;
+    const forceRefresh =
+      wantsRefresh &&
+      (Boolean(refreshUser?.isAdmin) || !isRateLimited(req, 'force_refresh_lb', 2, 3 * 60 * 1000, refreshUser));
+    try {
+      loc = await resolveLocationParam(url, customKey);
+      const cacheKey = `player:${loc.locationId}`;
+      const cached = !forceRefresh ? getTimedCache(leaderboardCache, cacheKey, LEADERBOARD_CACHE_TTL_MS) : null;
+      if (cached) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify(cached));
+      }
+
+      let lbRes = await fetchFromSupercell(
+        `/locations/${loc.locationId}/pathoflegend/players?limit=100`,
+        customKey
+      );
+      if (!lbRes.data?.items || lbRes.data.items.length === 0) {
+        lbRes = await fetchFromSupercell(
+          `/locations/${loc.locationId}/rankings/players?limit=100`,
+          customKey
+        );
+      }
+      if (lbRes.status === 200 && lbRes.data?.items && lbRes.data.items.length > 0) {
+        const payload = {
+          ...lbRes.data,
+          region: loc.countryCode,
+          locationId: loc.locationId,
+          locationName: loc.name,
+          updatedAt: new Date().toISOString(),
+          isFallback: false,
+        };
+        setTimedCache(leaderboardCache, cacheKey, payload, 120);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify(payload));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(
         JSON.stringify({
-          globalTournaments: [],
-          latestEvolutions: [],
-          champions: [],
-          totalOfficialCards: 123,
+          ...generateFallbackLeaderboard(loc),
+          region: loc.countryCode,
+          locationId: loc.locationId,
+          locationName: loc.name,
+          updatedAt: new Date().toISOString(),
+          isFallback: true,
+        })
+      );
+    } catch (error) {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(
+        JSON.stringify({
+          ...generateFallbackLeaderboard(loc),
+          region: loc.countryCode,
+          locationId: loc.locationId,
+          locationName: loc.name,
+          updatedAt: new Date().toISOString(),
+          isFallback: true,
         })
       );
     }
   }
 
-  // 3) GLOBAL VEYA TÜRKİYE LİDERLİK TABLOSU - İLK 100 OYUNCU (/api/leaderboard)
-  if (url.pathname === '/api/leaderboard') {
-    const region = url.searchParams.get('region') || 'global';
-    try {
-      if (region === 'TR') {
-        if (cachedLeaderboardTR) {
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify(cachedLeaderboardTR));
-        }
-        const trId = await getTurkeyLocationId(customKey);
-        let trRes = await fetchFromSupercell(
-          `/locations/${trId}/pathoflegend/players?limit=100`,
-          customKey
-        );
-        if (!trRes.data?.items || trRes.data.items.length === 0) {
-          trRes = await fetchFromSupercell(
-            `/locations/${trId}/rankings/players?limit=100`,
-            customKey
-          );
-        }
-        if (trRes.status === 200 && trRes.data?.items && trRes.data.items.length > 0) {
-          cachedLeaderboardTR = trRes.data;
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify(trRes.data));
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify(generateFallbackLeaderboard('TR')));
-      }
-
-      if (cachedLeaderboardGlobal) {
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify(cachedLeaderboardGlobal));
-      }
-      const lbRes = await fetchFromSupercell(
-        '/locations/global/pathoflegend/players?limit=100',
-        customKey
-      );
-      if (lbRes.status === 200 && lbRes.data?.items && lbRes.data.items.length > 0) {
-        cachedLeaderboardGlobal = lbRes.data;
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify(lbRes.data));
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify(generateFallbackLeaderboard('global')));
-    } catch (error) {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify(generateFallbackLeaderboard(region)));
-    }
-  }
-
-  // 3.5) EN İYİ 100 KLAN SIRALAMASI (/api/clan-leaderboard?region=global|TR)
+  // 3.5) DİNAMİK KLAN SIRALAMASI (/api/clan-leaderboard?region=...&locationId=...&refresh=1 — 20 dk TTL)
   if (url.pathname === '/api/clan-leaderboard') {
-    const region = url.searchParams.get('region') || 'global';
+    let loc = { key: 'global', locationId: 'global', countryCode: 'global', name: 'Global' };
+    const wantsRefresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
+    const refreshUser = wantsRefresh ? getAuthUserFromRequest(req) : null;
+    const forceRefresh =
+      wantsRefresh &&
+      (Boolean(refreshUser?.isAdmin) || !isRateLimited(req, 'force_refresh_clan_lb', 2, 3 * 60 * 1000, refreshUser));
     try {
-      if (region === 'TR') {
-        if (cachedClanLeaderboardTR) {
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify(cachedClanLeaderboardTR));
-        }
-        const trId = await getTurkeyLocationId(customKey);
-        const trRes = await fetchFromSupercell(
-          `/locations/${trId}/rankings/clans?limit=100`,
-          customKey
-        );
-        if (trRes.status === 200 && trRes.data?.items && trRes.data.items.length > 0) {
-          cachedClanLeaderboardTR = trRes.data;
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify(trRes.data));
-        }
+      loc = await resolveLocationParam(url, customKey);
+      const cacheKey = `clan:${loc.locationId}`;
+      const cached = !forceRefresh ? getTimedCache(leaderboardCache, cacheKey, LEADERBOARD_CACHE_TTL_MS) : null;
+      if (cached) {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify(generateFallbackClanLeaderboard('TR')));
+        return res.end(JSON.stringify(cached));
       }
 
-      if (cachedClanLeaderboardGlobal) {
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify(cachedClanLeaderboardGlobal));
-      }
       const lbRes = await fetchFromSupercell(
-        '/locations/global/rankings/clans?limit=100',
+        `/locations/${loc.locationId}/rankings/clans?limit=100`,
         customKey
       );
       if (lbRes.status === 200 && lbRes.data?.items && lbRes.data.items.length > 0) {
-        cachedClanLeaderboardGlobal = lbRes.data;
+        const payload = {
+          ...lbRes.data,
+          region: loc.countryCode,
+          locationId: loc.locationId,
+          locationName: loc.name,
+          updatedAt: new Date().toISOString(),
+          isFallback: false,
+        };
+        setTimedCache(leaderboardCache, cacheKey, payload, 120);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify(lbRes.data));
+        return res.end(JSON.stringify(payload));
       }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify(generateFallbackClanLeaderboard('global')));
+      return res.end(
+        JSON.stringify({
+          ...generateFallbackClanLeaderboard(loc),
+          region: loc.countryCode,
+          locationId: loc.locationId,
+          locationName: loc.name,
+          updatedAt: new Date().toISOString(),
+          isFallback: true,
+        })
+      );
     } catch (error) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify(generateFallbackClanLeaderboard(region)));
+      return res.end(
+        JSON.stringify({
+          ...generateFallbackClanLeaderboard(loc),
+          region: loc.countryCode,
+          locationId: loc.locationId,
+          locationName: loc.name,
+          updatedAt: new Date().toISOString(),
+          isFallback: true,
+        })
+      );
     }
   }
 
-  // 4) İSME GÖRE KLAN ARAMA (/api/clans/search?name=...)
+  // 4) İSME GÖRE KLAN ARAMA (/api/clans/search?name=... — 4 dk TTL)
   if (url.pathname === '/api/clans/search') {
+    if (isRateLimited(req, 'clans_search', 30, 60 * 1000)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
     const queryName = (url.searchParams.get('name') || '').trim();
     if (queryName.length < 3) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -2503,32 +4754,38 @@ function summarizeDeckRatings(voterKey) {
         })
       );
     }
+    const cacheKey = queryName.toLowerCase();
     try {
+      const cached = getTimedCache(clanSearchCache, cacheKey, CLAN_CACHE_TTL_MS);
+      if (cached) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify(cached));
+      }
       const searchRes = await fetchFromSupercell(
         `/clans?name=${encodeURIComponent(queryName)}&limit=20`,
         customKey
       );
       if (searchRes.status === 200 && Array.isArray(searchRes.data?.items)) {
+        const payload = { ...searchRes.data, isFallback: false };
+        setTimedCache(clanSearchCache, cacheKey, payload, 200);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify(searchRes.data));
+        return res.end(JSON.stringify(payload));
       }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(
         JSON.stringify({
-          items: [
-            { tag: '#2Y8L9Q', name: `${queryName} Efsaneleri`, members: 50, clanScore: 84620, requiredTrophies: 7000, location: { name: 'Türkiye' } },
-            { tag: '#8P9Q2V', name: `${queryName} Esports`, members: 48, clanScore: 79410, requiredTrophies: 6500, location: { name: 'Türkiye' } },
-            { tag: '#9L4K7M', name: `${queryName} Akademi`, members: 45, clanScore: 71200, requiredTrophies: 5500, location: { name: 'Türkiye' } },
-          ],
+          items: [],
+          isFallback: true,
+          error: searchRes.data?.reason || 'CLAN_SEARCH_UNAVAILABLE',
         })
       );
     } catch (error) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ items: [] }));
+      return res.end(JSON.stringify({ items: [], isFallback: true }));
     }
   }
 
-  // 5) KLAN TÜM DETAYLARI & ÜYE LİSTESİ (/api/clan/:tag)
+  // 5) KLAN TÜM DETAYLARI & ÜYE LİSTESİ (/api/clan/:tag — 4 dk TTL)
   if (url.pathname.startsWith('/api/clan/')) {
     const rawTag = decodeURIComponent(url.pathname.replace('/api/clan/', ''))
       .trim()
@@ -2537,21 +4794,50 @@ function summarizeDeckRatings(voterKey) {
     const encodedTag = encodeURIComponent(formattedTag);
 
     try {
+      const cached = getTimedCache(clanProfileCache, formattedTag, CLAN_CACHE_TTL_MS);
+      if (cached) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify(cached));
+      }
       const clanRes = await fetchFromSupercell(`/clans/${encodedTag}`, customKey);
       if (clanRes.status === 200 && clanRes.data?.name) {
+        setTimedCache(clanProfileCache, formattedTag, clanRes.data, 400);
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify(clanRes.data));
       }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify(generateFallbackClan(formattedTag)));
+      return res.end(
+        JSON.stringify({
+          tag: formattedTag,
+          name: null,
+          items: [],
+          memberList: [],
+          isFallback: true,
+          error: clanRes.status === 404 ? 'CLAN_NOT_FOUND' : 'CLAN_UNAVAILABLE',
+        })
+      );
     } catch (error) {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify(generateFallbackClan(formattedTag)));
+      return res.end(
+        JSON.stringify({
+          tag: formattedTag,
+          name: null,
+          items: [],
+          memberList: [],
+          isFallback: true,
+          error: 'CLAN_UNAVAILABLE',
+        })
+      );
     }
   }
 
-  // 6) OYUNCU TÜM DETAYLARI + SANDIK DÖNGÜSÜ + MAÇ GEÇMİŞİ (/api/player/:tag)
+  // 6) OYUNCU TÜM DETAYLARI + SANDIK DÖNGÜSÜ + MAÇ GEÇMİŞİ (/api/player/:tag — 90 sn TTL)
   if (url.pathname.startsWith('/api/player/')) {
+    const authViewer = getAuthUserFromRequest(req);
+    if (isRateLimited(req, 'player_lookup', 45, 60 * 1000, authViewer)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
     const rawTag = decodeURIComponent(url.pathname.replace('/api/player/', ''))
       .trim()
       .toUpperCase();
@@ -2559,24 +4845,68 @@ function summarizeDeckRatings(voterKey) {
     const encodedTag = encodeURIComponent(formattedTag);
 
     try {
-      const [profileRes, chestsRes, battlesRes] = await Promise.all([
+      const cached = getTimedCache(playerProfileCache, formattedTag, PLAYER_CACHE_TTL_MS);
+      if (cached) {
+        if (authViewer) {
+          await writeUserPrefs(authViewer.userId, { lastTag: formattedTag });
+          if (
+            authViewer.tag &&
+            authViewer.tag.toUpperCase() === formattedTag &&
+            typeof cached.profile?.trophies === 'number'
+          ) {
+            syncUserTrophiesInStore(
+              authViewer.userId,
+              formattedTag,
+              cached.profile.trophies,
+              cached.profile?.clan?.name || null
+            );
+          }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify(cached));
+      }
+
+      const [profileRes, battlesRes] = await Promise.all([
         fetchFromSupercell(`/players/${encodedTag}`, customKey),
-        fetchFromSupercell(`/players/${encodedTag}/upcomingchests`, customKey),
         fetchFromSupercell(`/players/${encodedTag}/battlelog`, customKey),
       ]);
 
-      writeUserPrefs({ lastTag: formattedTag });
+      const payload = {
+        profile: profileRes.data,
+        upcomingChests: [],
+        recentBattles: Array.isArray(battlesRes.data)
+          ? battlesRes.data.slice(0, 10)
+          : [],
+      };
+
+      if (profileRes.status === 200 && (profileRes.data?.tag || profileRes.data?.name)) {
+        setTimedCache(playerProfileCache, formattedTag, payload, 500);
+        if (authViewer) {
+          await writeUserPrefs(authViewer.userId, { lastTag: formattedTag });
+          if (
+            authViewer.tag &&
+            authViewer.tag.toUpperCase() === formattedTag &&
+            typeof profileRes.data?.trophies === 'number'
+          ) {
+            syncUserTrophiesInStore(
+              authViewer.userId,
+              formattedTag,
+              profileRes.data.trophies,
+              profileRes.data?.clan?.name || null
+            );
+          }
+        }
+        if (Array.isArray(payload.recentBattles) && payload.recentBattles.length > 0) {
+          setImmediate(() => {
+            try {
+              harvestBattlesIntoMetaPool(payload.recentBattles);
+            } catch (e) { logServerNonFatal('server', e); }
+          });
+        }
+      }
 
       res.writeHead(profileRes.status, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(
-        JSON.stringify({
-          profile: profileRes.data,
-          upcomingChests: chestsRes.data?.items || [],
-          recentBattles: Array.isArray(battlesRes.data)
-            ? battlesRes.data.slice(0, 10)
-            : [],
-        })
-      );
+      return res.end(JSON.stringify(payload));
     } catch (error) {
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'SERVER_ERROR', message: error.message }));
@@ -2594,8 +4924,71 @@ function summarizeDeckRatings(voterKey) {
   );
 });
 
-initCloudStore().then(() => {
-  server.listen(PORT, () => {
-    console.log(`🛡️ Royale HUB v8.0 Sunucusu (${CLOUD_STORE_ENABLED ? 'Bulut DB' : 'Yerel Depo'}) çalışıyor: http://localhost:${PORT}`);
+function runServerMaintenance() {
+  try {
+    const nowMs = Date.now();
+    const sessions = readStore('auth_sessions', SESSIONS_FILE, {});
+    const cleanedSessions = {};
+    let removedCount = 0;
+    for (const [tok, sess] of Object.entries(sessions)) {
+      if (isSessionExpired(sess, nowMs)) {
+        removedCount += 1;
+      } else {
+        cleanedSessions[tok] = sess;
+      }
+    }
+    if (removedCount > 0) {
+      writeStore('auth_sessions', SESSIONS_FILE, cleanedSessions);
+    }
+    pruneRuntimeCaches();
+  } catch (e) {
+    logServerNonFatal('maintenance', e);
+  }
+}
+
+if (require.main === module) {
+  initCloudStore().then(() => {
+    server.on('error', (err) => {
+      if (err && err.code === 'EADDRINUSE') {
+        console.error(`❌ Port ${PORT} zaten kullanımda! Eski sunucuyu kapatın veya PORT=... ile farklı bir port belirleyin.`);
+      } else {
+        console.error(`❌ Royale HUB sunucusu başlatılamadı (${err?.code || err?.message || err})`);
+      }
+      process.exit(1);
+    });
+    server.listen(PORT, '0.0.0.0', () => {
+      console.log(`🛡️ Royale HUB v8.0 Sunucusu (${CLOUD_STORE_ENABLED ? 'Bulut DB' : 'Yerel Depo'}) çalışıyor: http://localhost:${PORT} (127.0.0.1:${PORT})`);
+    });
+    const maintBootTimer = setTimeout(runServerMaintenance, 15000);
+    if (typeof maintBootTimer.unref === 'function') maintBootTimer.unref();
+    const maintIntervalTimer = setInterval(runServerMaintenance, 6 * 60 * 60 * 1000);
+    if (typeof maintIntervalTimer.unref === 'function') maintIntervalTimer.unref();
+    if (SUPERCELL_API_KEY) {
+      const initialTimer = setTimeout(() => {
+        getMetaDecksData(SUPERCELL_API_KEY, false).catch(() => {});
+      }, 8000);
+      if (typeof initialTimer.unref === 'function') initialTimer.unref();
+
+      const metaRefreshTimer = setInterval(() => {
+        getMetaDecksData(SUPERCELL_API_KEY, true).catch(() => {});
+      }, META_ENGINE_TTL_MS);
+      if (typeof metaRefreshTimer.unref === 'function') metaRefreshTimer.unref();
+    }
   });
-});
+}
+
+module.exports = {
+  buildFallbackArenaDecks,
+  buildBilingualDeckTitle,
+  ARENA_FALLBACK_PRESETS,
+  getMetaDecksData,
+  computeMetaDecayFactor,
+  getDecayedMetaUses,
+  isStaleMetaPoolEntry,
+  harvestBattlesIntoMetaPool,
+  ensureOfficialCardsCache,
+  getOfficialCardIndexes,
+  fetchFromSupercell,
+  getOfficialLocations,
+  SUPERCELL_API_KEY,
+};
