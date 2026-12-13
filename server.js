@@ -4,7 +4,30 @@ const https = require('https');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { sanitizeChatText, logServerNonFatal } = require('./server/utils/moderation');
+function requireWithFallback(candidates) {
+  for (const rel of candidates) {
+    const abs = path.join(__dirname, rel);
+    if (fs.existsSync(abs) || fs.existsSync(`${abs}.js`)) {
+      return require(abs);
+    }
+  }
+  return require(path.join(__dirname, candidates[0]));
+}
+
+const { sanitizeChatText, logServerNonFatal } = requireWithFallback([
+  './server/utils/moderation',
+  './moderation',
+]);
+const {
+  isPlayBillingConfigured,
+  verifyPlaySubscriptionPurchase,
+  verifyRtdnAuth,
+  decodeRtdnPubSubMessage,
+  processPlayRtdnEvent,
+} = requireWithFallback([
+  './server/services/playBilling',
+  './playBilling',
+]);
 
 function loadLocalEnvFile() {
   try {
@@ -48,6 +71,7 @@ const DECK_RATINGS_FILE = path.join(DATA_DIR, 'deck-ratings.json');
 const META_POOL_FILE = path.join(DATA_DIR, 'meta-decks-pool.json');
 const META_SEEN_BATTLES_FILE = path.join(DATA_DIR, 'meta-seen-battles.json');
 const TELEMETRY_FILE = path.join(DATA_DIR, 'telemetry-stats.json');
+const BILLING_PURCHASES_FILE = path.join(DATA_DIR, 'billing-purchases.json');
 
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || 'tahakablann@gmail.com')
   .split(',')
@@ -133,6 +157,26 @@ const DEFAULT_NEWS_ITEMS = [
     ],
   },
 ];
+
+function hasProAccess(userObj) {
+  if (!userObj || !userObj.isPro) return false;
+  if (!userObj.proExpiresAt) return true;
+  const expMs = new Date(userObj.proExpiresAt).getTime();
+  return Number.isFinite(expMs) && expMs > Date.now();
+}
+
+function buildProStatusByUserId() {
+  const users = readStore('auth_users', USERS_FILE, []);
+  const map = new Map();
+  if (Array.isArray(users)) {
+    for (const u of users) {
+      if (u && u.userId) {
+        map.set(u.userId, hasProAccess(u));
+      }
+    }
+  }
+  return map;
+}
 
 function isUserAdmin(userObj) {
   if (!userObj) return false;
@@ -231,6 +275,8 @@ let turkeyLocationAt = 0;
 
 const leaderboardCache = new Map();
 const playerProfileCache = new Map();
+const playerProfileStaleCache = new Map();
+const STALE_PLAYER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const clanProfileCache = new Map();
 const clanSearchCache = new Map();
 const arenaDecksCache = new Map();
@@ -539,6 +585,7 @@ async function initCloudStore() {
     ['meta_seen_battles', META_SEEN_BATTLES_FILE, []],
     ['meta_pool_version', META_POOL_VERSION_FILE, 0],
     ['telemetry_stats', TELEMETRY_FILE, { tabViews: {}, crashes: [] }],
+    ['billing_purchases', BILLING_PURCHASES_FILE, {}],
     ['user_prefs', PREFS_FILE, { lastTag: '#G9YV9GR8R', savedAccounts: [], savedDecks: [] }],
   ];
   for (const [key, filePath, fallback] of entries) {
@@ -604,6 +651,63 @@ function verifyPin(pin, salt, storedHash) {
     return crypto.timingSafeEqual(computed, saved);
   } catch (e) {
     return false;
+  }
+}
+
+const HAS_RECOVERY_SECRET = Boolean(
+  process.env.RECOVERY_ENC_SECRET || process.env.SESSION_SECRET
+);
+const RECOVERY_KEY_SEED =
+  process.env.RECOVERY_ENC_SECRET ||
+  process.env.SESSION_SECRET ||
+  (process.env.NODE_ENV === 'production' ? '' : 'royale-hub-recovery-aes-v1-seed');
+
+if (process.env.NODE_ENV === 'production' && !HAS_RECOVERY_SECRET) {
+  console.error(
+    '[SECURITY] RECOVERY_ENC_SECRET veya SESSION_SECRET prod ortaminda tanimli degil; acik kurtarma gosterimi devre disi.'
+  );
+}
+
+function deriveRecoveryCipherKey(salt) {
+  if (!RECOVERY_KEY_SEED) return null;
+  return crypto
+    .createHash('sha256')
+    .update(`${RECOVERY_KEY_SEED}:${String(salt || '')}`)
+    .digest();
+}
+
+function encryptRecoveryWord(word, salt) {
+  const plain = String(word || '').trim().toLowerCase();
+  if (!plain) return null;
+  const key = deriveRecoveryCipherKey(salt);
+  if (!key) return null;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+function decryptRecoveryWord(payload, salt) {
+  try {
+    const parts = String(payload || '').split(':');
+    if (parts.length !== 3) return null;
+    const [ivHex, tagHex, dataHex] = parts;
+    const key = deriveRecoveryCipherKey(salt);
+    if (!key) return null;
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      key,
+      Buffer.from(ivHex, 'hex')
+    );
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(dataHex, 'hex')),
+      decipher.final(),
+    ]);
+    return decrypted.toString('utf8');
+  } catch (e) {
+    return null;
   }
 }
 
@@ -693,6 +797,9 @@ function getAuthUserFromRequest(req) {
     trophies: typeof record.trophies === 'number' ? record.trophies : user.trophies,
     clanName: record.clanName || user.clanName || null,
     blockedAuthors: Array.isArray(record.blockedAuthors) ? record.blockedAuthors : [],
+    hasRecovery: Boolean(record.recoveryHash),
+    isPro: hasProAccess(record),
+    proExpiresAt: record.proExpiresAt || null,
     isAdmin: isUserAdmin(record),
   };
   touchPresence(hydrated);
@@ -1154,6 +1261,7 @@ function pruneRuntimeCaches() {
   }
   pruneTimedMap(leaderboardCache, LEADERBOARD_CACHE_TTL_MS);
   pruneTimedMap(playerProfileCache, PLAYER_CACHE_TTL_MS);
+  pruneTimedMap(playerProfileStaleCache, STALE_PLAYER_CACHE_TTL_MS);
   pruneTimedMap(clanProfileCache, CLAN_CACHE_TTL_MS);
   pruneTimedMap(clanSearchCache, CLAN_CACHE_TTL_MS);
   pruneTimedMap(arenaDecksCache, ARENA_DECKS_TTL_MS);
@@ -1200,10 +1308,47 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+const PW_LOCK_MAX_ATTEMPTS = 5;
+const PW_LOCK_DURATION_MS = 15 * 60 * 1000;
+
+function checkPasswordLock(record) {
+  if (!record?.pwLockedUntil) return { locked: false, retryAfterSec: 0 };
+  const remaining = record.pwLockedUntil - Date.now();
+  if (remaining > 0) {
+    return { locked: true, retryAfterSec: Math.ceil(remaining / 1000) };
+  }
+  return { locked: false, retryAfterSec: 0 };
+}
+
+function recordFailedPasswordAttempt(users, idx) {
+  if (idx < 0 || !users[idx]) return;
+  const rec = { ...users[idx] };
+  const nextCount = Number(rec.failedPwAttempts || 0) + 1;
+  rec.failedPwAttempts = nextCount;
+  if (nextCount >= PW_LOCK_MAX_ATTEMPTS) {
+    rec.pwLockedUntil = Date.now() + PW_LOCK_DURATION_MS;
+    rec.failedPwAttempts = 0;
+  }
+  users[idx] = rec;
+  writeStore('auth_users', USERS_FILE, users);
+}
+
+function clearPasswordAttempts(users, idx) {
+  if (idx < 0 || !users[idx]) return;
+  if (users[idx].failedPwAttempts || users[idx].pwLockedUntil) {
+    users[idx] = { ...users[idx], failedPwAttempts: 0, pwLockedUntil: null };
+    writeStore('auth_users', USERS_FILE, users);
+  }
+}
+
 async function deleteUserAccountAndData(userId) {
   const allUsers = readStore('auth_users', USERS_FILE, []);
   const targetUser = allUsers.find((u) => u.userId === userId);
   const targetTagUpper = targetUser?.tag ? String(targetUser.tag).trim().toUpperCase() : null;
+  if (targetTagUpper) {
+    playerProfileCache.delete(targetTagUpper);
+    playerProfileStaleCache.delete(targetTagUpper);
+  }
   const users = allUsers.filter((u) => u.userId !== userId);
   writeStore('auth_users', USERS_FILE, users);
 
@@ -1354,6 +1499,12 @@ const ALLOWED_ORIGINS = String(process.env.ALLOWED_ORIGINS || '')
   .map((s) => s.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 
+if (process.env.NODE_ENV === 'production' && ALLOWED_ORIGINS.length === 0) {
+  console.warn(
+    '[SECURITY] ALLOWED_ORIGINS prod ortaminda tanimli degil; yalnizca ayni host ve native isteklere izin verilecek.'
+  );
+}
+
 function resolveAllowedCorsOrigin(req) {
   const rawOrigin = String(req.headers.origin || '').trim();
   if (!rawOrigin) return { hasOrigin: false, allowedOrigin: null };
@@ -1374,7 +1525,7 @@ function resolveAllowedCorsOrigin(req) {
     /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(cleanOrigin) ||
     /^capacitor:\/\/localhost$/i.test(cleanOrigin)
   ) {
-    if (!isProd || ALLOWED_ORIGINS.length === 0) {
+    if (!isProd || process.env.ALLOW_LOCALHOST_CORS === 'true') {
       return { hasOrigin: true, allowedOrigin: cleanOrigin };
     }
   }
@@ -1452,15 +1603,20 @@ function buildRichDeckCard({ id = null, slug = '', nameEn = '', nameTr = '', eli
   const heroIcon = sc?.iconUrls?.heroMedium || null;
   const baseIcon = sc?.iconUrls?.medium || null;
 
-  const canEvo = sc
+  const isChampOfficial =
+    String(sc?.rarity || lc?.rarity || rarity || '').trim().toLowerCase() === 'champion' ||
+    String(lc?.rarity || rarity || '').trim().toLowerCase() === 'şampiyon';
+  const canEvo = isChampOfficial
+    ? false
+    : sc
     ? ((Number(sc.maxEvolutionLevel || 0) & 1) !== 0) || Boolean(evoIcon)
     : Boolean(lc?.evo);
   const canHero = sc
     ? ((Number(sc.maxEvolutionLevel || 0) & 2) !== 0) || Boolean(heroIcon)
     : Boolean(lc?.hero);
 
-  const finalEvo = Boolean(evo && (sc ? canEvo : true));
-  const finalHero = Boolean(!finalEvo && hero && (sc ? canHero : true));
+  const finalEvo = Boolean(evo && canEvo);
+  const finalHero = Boolean(!finalEvo && hero && canHero);
 
   return {
     id: sc?.id || lc?.id || id || 26000000,
@@ -1484,7 +1640,7 @@ const {
   getArenaRuleSet: getArenaRuleSetServer,
   isDeckLegalForArena: isDeckLegalForArenaServer,
   enforceArenaDeckSlots: enforceArenaDeckSlotsServer,
-} = require('./src/data/arenaRules');
+} = requireWithFallback(['./src/data/arenaRules', './arenaRules']);
 
 function getDeckMaxUnlockArenaServer(cards = []) {
   if (!Array.isArray(cards) || cards.length === 0) return 0;
@@ -1755,9 +1911,15 @@ function buildValidatedDeckCards(rawCards, indexes) {
     const cid = Number(c.id || 0);
     const lvl = Number(c.evolutionLevel || 0);
     const officialCard = indexes.byId.get(cid);
-    const supportsEvo = officialCard
+    const localCard = LOCAL_CARD_BY_ID.get(cid);
+    const isChamp =
+      String(officialCard?.rarity || localCard?.rarity || '').trim().toLowerCase() === 'champion' ||
+      String(localCard?.rarity || '').trim().toLowerCase() === 'şampiyon';
+    const supportsEvo = isChamp
+      ? false
+      : officialCard
       ? ((Number(officialCard.maxEvolutionLevel || 0) & 1) !== 0) || Boolean(officialCard.iconUrls?.evolutionMedium)
-      : Boolean(LOCAL_CARD_BY_ID.get(cid)?.evo);
+      : Boolean(localCard?.evo);
     const supportsHero = officialCard
       ? ((Number(officialCard.maxEvolutionLevel || 0) & 2) !== 0) || Boolean(officialCard.iconUrls?.heroMedium)
       : Boolean(LOCAL_CARD_BY_ID.get(cid)?.hero);
@@ -2120,7 +2282,12 @@ function buildPersonalized100MetaDecks(sortedDecks, playerIndex, indexes, filter
       const cid = Number(c?.id || 0);
       const official = indexes?.byId?.get(cid);
       const local = LOCAL_CARD_BY_ID.get(cid);
-      const supportsEvo = official
+      const isChamp =
+        String(official?.rarity || local?.rarity || '').trim().toLowerCase() === 'champion' ||
+        String(local?.rarity || '').trim().toLowerCase() === 'şampiyon';
+      const supportsEvo = isChamp
+        ? false
+        : official
         ? ((Number(official.maxEvolutionLevel || 0) & 1) !== 0) || Boolean(official.iconUrls?.evolutionMedium)
         : Boolean(local?.evo);
       const supportsHero = official
@@ -2581,6 +2748,54 @@ async function getMetaDecksData(apiKey, forceRefresh = false) {
   return metaEngineInFlight;
 }
 
+const GUEST_VOTER_ID_RE = /^v-[a-z0-9]{10,28}$/;
+
+function isValidGuestVoterId(id) {
+  return typeof id === 'string' && GUEST_VOTER_ID_RE.test(id.trim());
+}
+
+function mergeGuestDeckRatings(guestVoterId, userId) {
+  const cleanGuest = String(guestVoterId || '').trim();
+  const cleanUser = String(userId || '').trim();
+  if (
+    !isValidGuestVoterId(cleanGuest) ||
+    !cleanUser ||
+    cleanUser === cleanGuest ||
+    cleanUser.startsWith('v-')
+  ) {
+    return;
+  }
+  const store = { ...readStore('deck_ratings', DECK_RATINGS_FILE, {}) };
+  let changed = false;
+  Object.keys(store).forEach((deckId) => {
+    const rec = store[deckId];
+    if (rec?.votes && Object.prototype.hasOwnProperty.call(rec.votes, cleanGuest)) {
+      const nextVotes = { ...rec.votes };
+      const guestStars = Number(nextVotes[cleanGuest]);
+      // Çakışma kuralı: Hesapta bu deste için zaten oy varsa mevcut oyu ezme
+      if (
+        !Object.prototype.hasOwnProperty.call(nextVotes, cleanUser) &&
+        Number.isInteger(guestStars) &&
+        guestStars >= 1 &&
+        guestStars <= 5
+      ) {
+        nextVotes[cleanUser] = guestStars;
+      }
+      // Aktarılan veya çakışan misafir kaydını temizle (çift sayımı önle)
+      delete nextVotes[cleanGuest];
+      if (Object.keys(nextVotes).length === 0) {
+        delete store[deckId];
+      } else {
+        store[deckId] = { ...rec, votes: nextVotes };
+      }
+      changed = true;
+    }
+  });
+  if (changed) {
+    writeStore('deck_ratings', DECK_RATINGS_FILE, store);
+  }
+}
+
 function summarizeDeckRatings(voterKey) {
   const store = readStore('deck_ratings', DECK_RATINGS_FILE, {});
   const summaries = {};
@@ -2612,6 +2827,9 @@ function summarizeDeckRatings(voterKey) {
 const server = http.createServer(async (req, res) => {
   const { hasOrigin, allowedOrigin } = resolveAllowedCorsOrigin(req);
   res.setHeader('Vary', 'Origin');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
   if (allowedOrigin) {
     res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
   }
@@ -2710,6 +2928,7 @@ const server = http.createServer(async (req, res) => {
         service: 'Royale HUB Live API',
         version: '8.0.0',
         persistentDb: CLOUD_STORE_ENABLED ? 'cloud' : 'local',
+        recoveryEncryptionReady: Boolean(RECOVERY_KEY_SEED),
         uptime: process.uptime(),
         onlineCount: getOnlineUsers().length,
       })
@@ -2845,6 +3064,7 @@ const server = http.createServer(async (req, res) => {
         hashPinAsync(password, salt),
         hashPinAsync(recoveryAnswer, salt),
       ]);
+      const recoveryEncrypted = encryptRecoveryWord(recoveryAnswer, salt);
       const newRecord = {
         userId,
         email,
@@ -2852,6 +3072,7 @@ const server = http.createServer(async (req, res) => {
         salt,
         passwordHash,
         recoveryHash,
+        ...(recoveryEncrypted ? { recoveryEncrypted } : {}),
         ...crMeta,
         trackedTag: crMeta.tag,
         tagVerified,
@@ -2868,9 +3089,15 @@ const server = http.createServer(async (req, res) => {
         ...crMeta,
         trackedTag: crMeta.tag,
         tagVerified,
+        hasRecovery: true,
+        isPro: false,
+        proExpiresAt: null,
         isAdmin: tagVerified,
       };
       const token = createSession(user);
+      if (parsed.guestVoterId) {
+        mergeGuestDeckRatings(parsed.guestVoterId, user.userId);
+      }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ ok: true, token, user }));
     } catch (e) {
@@ -2891,10 +3118,24 @@ const server = http.createServer(async (req, res) => {
       const password = String(parsed.password || '');
       const users = [...readStore('auth_users', USERS_FILE, [])];
       const idx = users.findIndex((u) => u.email === email);
+      if (idx >= 0) {
+        const lockState = checkPasswordLock(users[idx]);
+        if (lockState.locked) {
+          res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(
+            JSON.stringify({
+              error: 'ACCOUNT_LOCKED_TEMP',
+              retryAfterSec: lockState.retryAfterSec,
+            })
+          );
+        }
+      }
       if (idx < 0 || !(await verifyPinAsync(password, users[idx].salt, users[idx].passwordHash))) {
+        if (idx >= 0) recordFailedPasswordAttempt(users, idx);
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'INVALID_CREDENTIALS' }));
       }
+      clearPasswordAttempts(users, idx);
 
       const found = users[idx];
       if (found.banned) {
@@ -2928,15 +3169,59 @@ const server = http.createServer(async (req, res) => {
         trophies: typeof found.trophies === 'number' ? found.trophies : null,
         clanName: found.clanName || null,
         blockedAuthors: Array.isArray(found.blockedAuthors) ? found.blockedAuthors : [],
+        hasRecovery: Boolean(found.recoveryHash),
+        isPro: hasProAccess(found),
+        proExpiresAt: found.proExpiresAt || null,
         isAdmin: isUserAdmin(found),
       };
       const token = createSession(user);
+      if (parsed.guestVoterId) {
+        mergeGuestDeckRatings(parsed.guestVoterId, user.userId);
+      }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ ok: true, token, user }));
     } catch (e) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
     }
+  }
+
+  async function verifyAndResetPasswordWithRecovery({
+    users,
+    idx,
+    recoveryAnswer,
+    newPassword,
+    invalidateAllSessions = false,
+  }) {
+    if (newPassword.length < 6) {
+      return { status: 400, error: 'PASSWORD_TOO_SHORT' };
+    }
+    if (idx < 0 || !users[idx]) {
+      return { status: 404, error: 'ACCOUNT_NOT_FOUND' };
+    }
+    const found = users[idx];
+    if (!found.recoveryHash || !(await verifyPinAsync(recoveryAnswer, found.salt, found.recoveryHash))) {
+      return { status: 401, error: 'WRONG_RECOVERY' };
+    }
+    found.passwordHash = await hashPinAsync(newPassword, found.salt);
+    users[idx] = found;
+    writeStore('auth_users', USERS_FILE, users);
+    if (invalidateAllSessions) {
+      const sessions = readStore('auth_sessions', SESSIONS_FILE, {});
+      const cleanedSessions = {};
+      let invalidated = 0;
+      for (const [tok, sess] of Object.entries(sessions || {})) {
+        if (sess && sess.userId === found.userId) {
+          invalidated += 1;
+        } else {
+          cleanedSessions[tok] = sess;
+        }
+      }
+      if (invalidated > 0) {
+        writeStore('auth_sessions', SESSIONS_FILE, cleanedSessions);
+      }
+    }
+    return { status: 200, ok: true };
   }
 
   // 3) ŞİFRE SIFIRLAMA / KURTARMA (/api/auth/forgot-password)
@@ -2951,40 +3236,196 @@ const server = http.createServer(async (req, res) => {
       const recoveryAnswer = String(parsed.recoveryAnswer || '').trim().toLowerCase();
       const newPassword = String(parsed.newPassword || '');
 
+      const users = [...readStore('auth_users', USERS_FILE, [])];
+      const idx = users.findIndex((u) => u.email === email);
+      const result = await verifyAndResetPasswordWithRecovery({
+        users,
+        idx,
+        recoveryAnswer,
+        newPassword,
+        invalidateAllSessions: true,
+      });
+      if (!result.ok) {
+        res.writeHead(result.status, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: result.error }));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
+  }
+
+  if (url.pathname === '/api/auth/change-password' && req.method === 'POST') {
+    const authUser = getAuthUserFromRequest(req);
+    if (!authUser) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'UNAUTHORIZED' }));
+    }
+    if (isRateLimited(req, 'auth_change_pw', 10, 60 * 1000, authUser)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const currentPassword = String(parsed.currentPassword || '');
+      const recoveryAnswer = String(parsed.recoveryAnswer || '').trim().toLowerCase();
+      const newPassword = String(parsed.newPassword || '');
       if (newPassword.length < 6) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'PASSWORD_TOO_SHORT' }));
       }
       const users = [...readStore('auth_users', USERS_FILE, [])];
-      const idx = users.findIndex((u) => u.email === email);
+      const idx = users.findIndex((u) => u.userId === authUser.userId);
+      if (idx < 0) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'ACCOUNT_NOT_FOUND' }));
+      }
+      if (recoveryAnswer) {
+        const result = await verifyAndResetPasswordWithRecovery({
+          users,
+          idx,
+          recoveryAnswer,
+          newPassword,
+          invalidateAllSessions: false,
+        });
+        if (!result.ok) {
+          res.writeHead(result.status, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: result.error }));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: true }));
+      }
+      const found = users[idx];
+      if (!found.passwordHash || !(await verifyPinAsync(currentPassword, found.salt, found.passwordHash))) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'WRONG_CREDENTIALS' }));
+      }
+      found.passwordHash = await hashPinAsync(newPassword, found.salt);
+      users[idx] = found;
+      writeStore('auth_users', USERS_FILE, users);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
+  }
+
+  if (url.pathname === '/api/auth/update-recovery' && req.method === 'POST') {
+    const authUser = getAuthUserFromRequest(req);
+    if (!authUser) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'UNAUTHORIZED' }));
+    }
+    if (isRateLimited(req, 'auth_update_recovery', 10, 60 * 1000, authUser)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const currentPassword = String(parsed.currentPassword || '');
+      const recoveryAnswer = String(parsed.recoveryAnswer || '').trim().toLowerCase();
+      if (recoveryAnswer.length < 2) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'RECOVERY_TOO_SHORT' }));
+      }
+      const users = [...readStore('auth_users', USERS_FILE, [])];
+      const idx = users.findIndex((u) => u.userId === authUser.userId);
       if (idx < 0) {
         res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'ACCOUNT_NOT_FOUND' }));
       }
       const found = users[idx];
-      if (!found.recoveryHash || !(await verifyPinAsync(recoveryAnswer, found.salt, found.recoveryHash))) {
+      if (!found.passwordHash || !(await verifyPinAsync(currentPassword, found.salt, found.passwordHash))) {
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'WRONG_RECOVERY' }));
+        return res.end(JSON.stringify({ error: 'WRONG_CREDENTIALS' }));
       }
-
-      found.passwordHash = await hashPinAsync(newPassword, found.salt);
+      found.recoveryHash = await hashPinAsync(recoveryAnswer, found.salt);
+      const recoveryEncrypted = encryptRecoveryWord(recoveryAnswer, found.salt);
+      if (recoveryEncrypted) {
+        found.recoveryEncrypted = recoveryEncrypted;
+      }
       users[idx] = found;
       writeStore('auth_users', USERS_FILE, users);
-      const sessions = readStore('auth_sessions', SESSIONS_FILE, {});
-      const cleanedSessions = {};
-      let invalidated = 0;
-      for (const [tok, sess] of Object.entries(sessions || {})) {
-        if (sess && sess.userId === found.userId) {
-          invalidated += 1;
-        } else {
-          cleanedSessions[tok] = sess;
-        }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true, hasRecovery: true }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
+  }
+
+  if (url.pathname === '/api/auth/reveal-recovery' && req.method === 'POST') {
+    const authUser = getAuthUserFromRequest(req);
+    if (!authUser) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+    }
+    if (isRateLimited(req, 'auth_reveal_recovery', 10, 60 * 1000, authUser)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
+    if (!RECOVERY_KEY_SEED) {
+      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(
+        JSON.stringify({
+          ok: false,
+          error: 'RECOVERY_SECRET_MISSING',
+          message: 'Recovery encryption secret is not configured.',
+        })
+      );
+    }
+    try {
+      const users = readStore('auth_users', USERS_FILE, []);
+      const found = users.find((u) => u.userId === authUser.userId);
+      if (!found) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(
+          JSON.stringify({
+            ok: false,
+            error: 'ACCOUNT_NOT_FOUND',
+            message: 'Account not found.',
+          })
+        );
       }
-      if (invalidated > 0) {
-        writeStore('auth_sessions', SESSIONS_FILE, cleanedSessions);
+      const lockState = checkPasswordLock(found);
+      if (lockState.locked) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(
+          JSON.stringify({
+            ok: false,
+            error: 'ACCOUNT_LOCKED_TEMP',
+            retryAfterSec: lockState.retryAfterSec,
+          })
+        );
+      }
+      if (!found.recoveryHash) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(
+          JSON.stringify({
+            ok: false,
+            error: 'RECOVERY_NOT_SET',
+            message: 'No recovery word is set for this account.',
+          })
+        );
+      }
+      const recoveryWord = found.recoveryEncrypted
+        ? decryptRecoveryWord(found.recoveryEncrypted, found.salt)
+        : null;
+      if (!recoveryWord) {
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(
+          JSON.stringify({
+            ok: false,
+            error: 'RECOVERY_HASH_ONLY',
+            message: 'Legacy recovery word is hash-only and cannot be decrypted.',
+          })
+        );
       }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true }));
+      return res.end(JSON.stringify({ ok: true, recoveryWord }));
     } catch (e) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
@@ -3077,6 +3518,193 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
     }
+  }
+
+  // 4.5) ROYALEHUB PRO YETKİ & GOOGLE PLAY BILLING DOĞRULAMA (/api/billing/* & /api/pro/*)
+  if (url.pathname === '/api/billing/pro-status' && req.method === 'GET') {
+    const authUser = getAuthUserFromRequest(req);
+    if (!authUser) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(
+      JSON.stringify({
+        ok: true,
+        isPro: hasProAccess(authUser),
+        proExpiresAt: authUser.proExpiresAt || null,
+      })
+    );
+  }
+
+  if (url.pathname === '/api/billing/verify-purchase' && req.method === 'POST') {
+    const authUser = getAuthUserFromRequest(req);
+    if (!authUser) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+    }
+    if (isRateLimited(req, 'billing_verify', 10, 60 * 1000, authUser)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
+    if (!isPlayBillingConfigured()) {
+      res.writeHead(501, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'PLAY_BILLING_NOT_CONFIGURED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const packageName = String(parsed.packageName || '').trim();
+      const productId = String(parsed.productId || '').trim();
+      const basePlanId = String(parsed.basePlanId || '').trim();
+      const planType = String(parsed.planType || '').trim();
+      const purchaseToken = String(parsed.purchaseToken || '').trim();
+      if (!productId || !purchaseToken) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: false, error: 'PURCHASE_TOKEN_REQUIRED' }));
+      }
+      const tokenHash = crypto.createHash('sha256').update(purchaseToken).digest('hex');
+      const purchases = { ...readStore('billing_purchases', BILLING_PURCHASES_FILE, {}) };
+      const existing = purchases[tokenHash];
+      if (existing) {
+        if (existing.userId !== authUser.userId) {
+          res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ ok: false, error: 'PURCHASE_TOKEN_ALREADY_CLAIMED' }));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(
+          JSON.stringify({
+            ok: true,
+            idempotent: true,
+            isPro: hasProAccess(authUser),
+            proExpiresAt: authUser.proExpiresAt || existing.proExpiresAt || null,
+            productId: existing.productId || productId,
+            basePlanId: existing.basePlanId || basePlanId || null,
+            planType: existing.planType || planType || null,
+          })
+        );
+      }
+
+      const verification = await verifyPlaySubscriptionPurchase({
+        packageName,
+        productId,
+        basePlanId,
+        planType,
+        purchaseToken,
+      });
+      if (!verification.ok) {
+        res.writeHead(verification.status || 400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: false, error: verification.error }));
+      }
+
+      const users = [...readStore('auth_users', USERS_FILE, [])];
+      const uIdx = users.findIndex((u) => u.userId === authUser.userId);
+      if (uIdx < 0) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: false, error: 'ACCOUNT_NOT_FOUND' }));
+      }
+      const resolvedProductId = verification.productId || productId;
+      const resolvedBasePlanId = verification.basePlanId || basePlanId || null;
+      const resolvedPlanType = verification.planType || planType || null;
+      users[uIdx] = {
+        ...users[uIdx],
+        isPro: true,
+        proExpiresAt: verification.proExpiresAt,
+        proPlanType: resolvedPlanType,
+        proBasePlanId: resolvedBasePlanId,
+      };
+      writeStore('auth_users', USERS_FILE, users);
+
+      purchases[tokenHash] = {
+        userId: authUser.userId,
+        productId: resolvedProductId,
+        basePlanId: resolvedBasePlanId,
+        planType: resolvedPlanType,
+        orderId: verification.orderId || String(parsed.orderId || '').slice(0, 120),
+        proExpiresAt: verification.proExpiresAt,
+        verifiedAt: new Date().toISOString(),
+      };
+      writeStore('billing_purchases', BILLING_PURCHASES_FILE, purchases);
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          idempotent: false,
+          isPro: true,
+          proExpiresAt: verification.proExpiresAt,
+          productId: resolvedProductId,
+          basePlanId: resolvedBasePlanId,
+          planType: resolvedPlanType,
+        })
+      );
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: false, error: 'BAD_REQUEST' }));
+    }
+  }
+
+  if (url.pathname === '/api/billing/rtdn' && req.method === 'POST') {
+    if (isRateLimited(req, 'billing_rtdn', 120, 60 * 1000)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
+    const authCheck = verifyRtdnAuth(req, url);
+    if (!authCheck.ok) {
+      res.writeHead(authCheck.status || 401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: false, error: authCheck.error }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const decoded = decodeRtdnPubSubMessage(parsed);
+      if (!decoded) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: false, error: 'INVALID_RTDN_PAYLOAD' }));
+      }
+      if (CLOUD_STORE_ENABLED) {
+        await Promise.all([
+          loadCloudStoreKey('billing_purchases', BILLING_PURCHASES_FILE, {}),
+          loadCloudStoreKey('auth_users', USERS_FILE, []),
+        ]);
+      }
+      const purchases = { ...readStore('billing_purchases', BILLING_PURCHASES_FILE, {}) };
+      const users = [...readStore('auth_users', USERS_FILE, [])];
+      const result = await processPlayRtdnEvent(decoded, {
+        purchasesStore: purchases,
+        usersStore: users,
+      });
+      if (result.mutated) {
+        writeStore('auth_users', USERS_FILE, users);
+        writeStore('billing_purchases', BILLING_PURCHASES_FILE, purchases);
+      }
+      res.writeHead(result.status || 200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify(result));
+    } catch (e) {
+      logServerNonFatal('billing-rtdn', e);
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: false, error: 'BAD_REQUEST' }));
+    }
+  }
+
+  if (url.pathname === '/api/pro/perks' && req.method === 'GET') {
+    const authUser = getAuthUserFromRequest(req);
+    if (!authUser) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+    }
+    if (!hasProAccess(authUser)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'PRO_REQUIRED' }));
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(
+      JSON.stringify({
+        ok: true,
+        adFree: true,
+        prioritySupport: true,
+        cloudVaultUnlimited: true,
+        proExpiresAt: authUser.proExpiresAt || null,
+      })
+    );
   }
 
   // 5) OTURUM DOĞRULAMA, ÇIKIŞ & HESAP/VERİ SİLME
@@ -3180,10 +3808,16 @@ const server = http.createServer(async (req, res) => {
     const chatMessages = readStore('global_chat', GLOBAL_CHAT_FILE, []);
     if (req.method === 'GET') {
       const targetRoom = normalizeChatRoom(url.searchParams.get('room'));
+      const proByUid = buildProStatusByUserId();
       const visible = chatMessages
         .filter((m) => (m && m.room ? normalizeChatRoom(m.room) : 'global') === targetRoom)
         .slice(0, 60)
-        .map(({ reportedBy, ...safeMsg }) => safeMsg);
+        .map(({ reportedBy, ...safeMsg }) => ({
+          ...safeMsg,
+          isPro: safeMsg.userId && proByUid.has(safeMsg.userId)
+            ? proByUid.get(safeMsg.userId)
+            : Boolean(safeMsg.isPro),
+        }));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(
         JSON.stringify({
@@ -3231,6 +3865,7 @@ const server = http.createServer(async (req, res) => {
           trophies: resolvedTrophies,
           clanName: user.clanName || null,
           isAdmin: Boolean(user.isAdmin || isUserAdmin(user)),
+          isPro: hasProAccess(user),
           room,
           text: cleanText,
           createdAt: new Date().toISOString(),
@@ -3252,6 +3887,10 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/global-chat/report' && req.method === 'POST') {
     try {
       const reporter = getAuthUserFromRequest(req);
+      if (!reporter) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+      }
       if (isRateLimited(req, 'chat_report_post', 10, 5 * 60 * 1000, reporter)) {
         res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(
@@ -3312,11 +3951,16 @@ const server = http.createServer(async (req, res) => {
     getAuthUserFromRequest(req);
     const shares = readStore('deck_shares', DECK_SHARES_FILE, getDefaultDeckShares());
     if (req.method === 'GET') {
-      const visible = shares.slice(0, 60).map(({ likedBy, dislikedBy, reportedBy, ...d }) => ({
-        ...d,
-        evoIds: Array.isArray(d.evoIds) ? d.evoIds : [],
-        heroIds: Array.isArray(d.heroIds) ? d.heroIds : [],
-      }));
+      const proByUid = buildProStatusByUserId();
+      const visible = shares.slice(0, 60).map(({ likedBy, dislikedBy, reportedBy, ...d }) => {
+        const ownerUid = d.ownerUserId || d.userId;
+        return {
+          ...d,
+          isPro: ownerUid && proByUid.has(ownerUid) ? proByUid.get(ownerUid) : Boolean(d.isPro),
+          evoIds: Array.isArray(d.evoIds) ? d.evoIds : [],
+          heroIds: Array.isArray(d.heroIds) ? d.heroIds : [],
+        };
+      });
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ items: visible }));
     }
@@ -3364,12 +4008,14 @@ const server = http.createServer(async (req, res) => {
         const entry = {
           id: 'ds-' + Date.now(),
           userId: user.userId,
+          ownerUserId: user.userId,
           author: user.displayName,
           authorTag: user.tag || null,
           trackedTag: user.trackedTag || user.tag || null,
           tagVerified: Boolean(user.tagVerified),
           trophies: typeof user.trophies === 'number' ? user.trophies : null,
           isAdmin: Boolean(user.isAdmin || isUserAdmin(user)),
+          isPro: hasProAccess(user),
           title,
           description,
           modeTag,
@@ -3419,7 +4065,8 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'NOT_FOUND' }));
       }
-      if (target.userId !== user.userId && !user.isAdmin && !isUserAdmin(user)) {
+      const ownerId = target.ownerUserId || target.userId;
+      if (ownerId !== user.userId && !user.isAdmin && !isUserAdmin(user)) {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'FORBIDDEN' }));
       }
@@ -3434,16 +4081,19 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/deck-shares/like' && req.method === 'POST') {
-    if (isRateLimited(req, 'deck_like', 40, 60 * 1000)) {
+    const voterUser = getAuthUserFromRequest(req);
+    if (!voterUser) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+    }
+    if (isRateLimited(req, 'deck_like', 40, 60 * 1000, voterUser)) {
       res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
     }
     try {
-      const voterUser = getAuthUserFromRequest(req);
       const parsed = await readPostBody(req);
       const act = String(parsed.action || 'like').trim().toLowerCase();
-      const rawIp = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'anon').split(',')[0].trim();
-      const voterId = voterUser?.userId || String(parsed.voterId || '').trim() || `ip:${rawIp}`;
+      const voterId = voterUser.userId;
       const shares = [...readStore('deck_shares', DECK_SHARES_FILE, getDefaultDeckShares())];
       const target = shares.find((d) => d.id === parsed.deckShareId);
       if (target) {
@@ -3486,6 +4136,10 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/deck-shares/report' && req.method === 'POST') {
     try {
       const reporter = getAuthUserFromRequest(req);
+      if (!reporter) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+      }
       if (isRateLimited(req, 'deck_report_post', 10, 5 * 60 * 1000, reporter)) {
         res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(
@@ -3549,16 +4203,30 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const parsed = await readPostBody(req);
-      const rawStats = readStore('telemetry_stats', TELEMETRY_FILE, { tabViews: {}, crashes: [] });
+      const rawStats = readStore('telemetry_stats', TELEMETRY_FILE, {
+        tabViews: {},
+        crashes: [],
+        softGateEvents: { shown: 0, dismissed: 0, cta_click: 0 },
+      });
       const stats = {
         tabViews: rawStats && typeof rawStats.tabViews === 'object' ? { ...rawStats.tabViews } : {},
         crashes: Array.isArray(rawStats?.crashes) ? [...rawStats.crashes] : [],
+        softGateEvents:
+          rawStats && typeof rawStats.softGateEvents === 'object'
+            ? { ...rawStats.softGateEvents }
+            : { shown: 0, dismissed: 0, cta_click: 0 },
       };
       const evType = String(parsed.type || '').trim();
       if (evType === 'tab_view') {
         const tab = String(parsed.tab || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
         if (tab) {
           stats.tabViews[tab] = (Number(stats.tabViews[tab]) || 0) + 1;
+        }
+      } else if (evType === 'soft_gate') {
+        const act = String(parsed.action || '').trim();
+        const ALLOWED_SOFT_GATE = new Set(['shown', 'dismissed', 'cta_click']);
+        if (ALLOWED_SOFT_GATE.has(act)) {
+          stats.softGateEvents[act] = (Number(stats.softGateEvents[act]) || 0) + 1;
         }
       } else if (evType === 'crash') {
         stats.crashes.unshift({
@@ -3948,10 +4616,54 @@ const server = http.createServer(async (req, res) => {
       trophies: typeof u.trophies === 'number' ? u.trophies : null,
       banned: Boolean(u.banned),
       isAdmin: isUserAdmin(u),
+      isPro: hasProAccess(u),
+      proExpiresAt: u.proExpiresAt || null,
       createdAt: u.createdAt,
     }));
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({ ok: true, items: users }));
+  }
+
+  if (url.pathname === '/api/admin/users/pro' && req.method === 'POST') {
+    const adminUser = getAuthUserFromRequest(req);
+    if (!adminUser?.isAdmin) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'ADMIN_REQUIRED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const targetId = String(parsed.userId || '').trim();
+      const action = String(parsed.action || 'grant_30d').trim();
+      const users = [...readStore('auth_users', USERS_FILE, [])];
+      const idx = users.findIndex((u) => u.userId === targetId);
+      if (idx < 0) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'ACCOUNT_NOT_FOUND' }));
+      }
+      if (action === 'revoke') {
+        users[idx] = { ...users[idx], isPro: false, proExpiresAt: null };
+      } else {
+        const currentExp = users[idx].proExpiresAt
+          ? new Date(users[idx].proExpiresAt).getTime()
+          : 0;
+        const baseMs = currentExp > Date.now() ? currentExp : Date.now();
+        const nextExp = new Date(baseMs + 30 * 24 * 60 * 60 * 1000).toISOString();
+        users[idx] = { ...users[idx], isPro: true, proExpiresAt: nextExp };
+      }
+      writeStore('auth_users', USERS_FILE, users);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          userId: users[idx].userId,
+          isPro: hasProAccess(users[idx]),
+          proExpiresAt: users[idx].proExpiresAt || null,
+        })
+      );
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
   }
 
   if (url.pathname === '/api/admin/users/ban' && req.method === 'POST') {
@@ -4213,12 +4925,16 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/deck-ratings/rate' && req.method === 'POST') {
-    if (isRateLimited(req, 'deck_rate', 40, 60 * 1000)) {
+    const authUser = getAuthUserFromRequest(req);
+    if (!authUser) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+    }
+    if (isRateLimited(req, 'deck_rate', 40, 60 * 1000, authUser)) {
       res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
     }
     try {
-      const authUser = getAuthUserFromRequest(req);
       const parsed = await readPostBody(req);
       const deckId = String(parsed.deckId || '').trim().slice(0, 120);
       const rawRating = parseInt(parsed.rating, 10);
@@ -4228,15 +4944,7 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'DECK_ID_REQUIRED' }));
       }
-      const voterKey =
-        authUser?.userId ||
-        String(
-          parsed.voterId ||
-            req.headers['x-voter-id'] ||
-            req.headers['x-forwarded-for'] ||
-            req.socket?.remoteAddress ||
-            'anon'
-        );
+      const voterKey = authUser.userId;
       const store = { ...readStore('deck_ratings', DECK_RATINGS_FILE, {}) };
       const current = store[deckId] || { votes: {}, deck: null };
       const nextVotes = { ...(current.votes || {}) };
@@ -4840,7 +5548,8 @@ const server = http.createServer(async (req, res) => {
     }
     const rawTag = decodeURIComponent(url.pathname.replace('/api/player/', ''))
       .trim()
-      .toUpperCase();
+      .toUpperCase()
+      .replace(/O/g, '0');
     const formattedTag = rawTag.startsWith('#') ? rawTag : `#${rawTag}`;
     const encodedTag = encodeURIComponent(formattedTag);
 
@@ -4881,6 +5590,7 @@ const server = http.createServer(async (req, res) => {
 
       if (profileRes.status === 200 && (profileRes.data?.tag || profileRes.data?.name)) {
         setTimedCache(playerProfileCache, formattedTag, payload, 500);
+        setTimedCache(playerProfileStaleCache, formattedTag, payload, 500);
         if (authViewer) {
           await writeUserPrefs(authViewer.userId, { lastTag: formattedTag });
           if (
@@ -4903,11 +5613,30 @@ const server = http.createServer(async (req, res) => {
             } catch (e) { logServerNonFatal('server', e); }
           });
         }
+      } else if (profileRes.status === 429 || profileRes.status >= 500) {
+        const staleCached = getTimedCache(
+          playerProfileStaleCache,
+          formattedTag,
+          STALE_PLAYER_CACHE_TTL_MS
+        );
+        if (staleCached) {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ ...staleCached, stale: true }));
+        }
       }
 
       res.writeHead(profileRes.status, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify(payload));
     } catch (error) {
+      const staleCached = getTimedCache(
+        playerProfileStaleCache,
+        formattedTag,
+        STALE_PLAYER_CACHE_TTL_MS
+      );
+      if (staleCached) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ...staleCached, stale: true }));
+      }
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'SERVER_ERROR', message: error.message }));
     }

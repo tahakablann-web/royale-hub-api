@@ -7,6 +7,8 @@ services:
     startCommand: node server.js
     healthCheckPath: /health
     envVars:
+      - key: NODE_ENV
+        value: production
       - key: PORT
         value: 4000
       - key: CR_USE_PROXY
@@ -16,4 +18,16 @@ services:
       - key: UPSTASH_REDIS_REST_URL
         sync: false
       - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: RECOVERY_ENC_SECRET
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: GOOGLE_PLAY_PACKAGE_NAME
+        value: "com.royalehub.decksstats"
+      - key: GOOGLE_PLAY_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: GOOGLE_PLAY_RTDN_TOKEN
         sync: false
