@@ -533,7 +533,7 @@ function writeStore(storeKey, filePath, data) {
   });
 }
 
-const NEWS_SCHEMA_VERSION = 5;
+const NEWS_SCHEMA_VERSION = 6;
 const NEWS_VERSION_FILE = path.join(DATA_DIR, 'news-version.json');
 const CLASH_BLOG_URL = 'https://supercell.com/en/games/clashroyale/blog/';
 const NEWS_SYNC_INTERVAL_MS = 25 * 60 * 1000;
@@ -835,6 +835,45 @@ async function translateChunkMyMemory(chunk, sl, tl) {
   return out.join(' ').trim() || null;
 }
 
+async function translateChunkClients5(chunk, sl, tl) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 3500) : null;
+  try {
+    const apiUrl = `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=${encodeURIComponent(
+      sl
+    )}&tl=${encodeURIComponent(tl)}&q=${encodeURIComponent(chunk)}`;
+    const resp = await fetch(apiUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!resp.ok) return null;
+    const json = await resp.json();
+    const first = Array.isArray(json) ? json[0] : null;
+    const tr = Array.isArray(first) ? first[0] : first;
+    return typeof tr === 'string' && tr.trim() ? tr.trim() : null;
+  } catch (err) {
+    logServerNonFatal('news-translate-c5', err);
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function polishNewsTranslation(text, targetLang) {
+  const s = String(text || '').trim();
+  if (!s) return s;
+  const tl = String(targetLang || '').trim().toLowerCase();
+  if (tl === 'tr') {
+    return s
+      .replace(/\bBakiye Değişiklikleri\b/gi, 'Denge Değişiklikleri')
+      .replace(/\bBakiye Güncellemesi\b/gi, 'Denge Güncellemesi')
+      .replace(/\bBuz Sihirbazı\b/gi, 'Buz Büyücüsü')
+      .replace(/\bİsabet Puanı\b/gi, 'Can Puanı')
+      .replace(/\bGözleme Tetikleyicisi\b/gi, 'Pankek Tetikleyicisi');
+  }
+  return s;
+}
+
 async function translatePlainText(text, targetLang, sourceLang = 'en') {
   const clean = String(text || '').trim();
   if (!clean) return '';
@@ -860,12 +899,15 @@ async function translatePlainText(text, targetLang, sourceLang = 'en') {
   for (const chunk of chunks) {
     let translated = await translateChunkGoogle(chunk, sl, tl);
     if (!translated) {
+      translated = await translateChunkClients5(chunk, sl, tl);
+    }
+    if (!translated) {
       translated = await translateChunkMyMemory(chunk, sl, tl);
     }
     if (!translated) return null;
     outParts.push(translated);
   }
-  return outParts.join('\n').trim();
+  return polishNewsTranslation(outParts.join('\n').trim(), targetLang);
 }
 
 async function translateNewsItemToLang(item, targetLang) {
@@ -1119,12 +1161,31 @@ async function ensureMetaPoolSchemaVersion() {
   }
   const currentNewsVer = Number(readStore('news_schema_version', NEWS_VERSION_FILE, 0) || 0);
   if (currentNewsVer !== NEWS_SCHEMA_VERSION) {
-    const existingNews = readStore('remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS);
-    const cleanedNews = Array.isArray(existingNews)
-      ? existingNews.filter((n) => !String(n?.id || '').startsWith('official-') && !/^news-[123]$/.test(String(n?.id || '')))
-      : [];
-    writeStore('remote_news', NEWS_FILE, cleanedNews);
-    writeStore('news_schema_version', NEWS_VERSION_FILE, NEWS_SCHEMA_VERSION);
+    const existingNews = readStore('remote_news', NEWS_FILE, []);
+    const seedNewsPath = path.join(__dirname, 'news-seed.json');
+    const seededNews = readJsonFile(seedNewsPath, []);
+    const mergedNewsMap = new Map();
+    for (const item of Array.isArray(existingNews) ? existingNews : []) {
+      if (!item || !item.id || String(item.id).startsWith('official-') || /^news-[123]$/.test(String(item.id))) continue;
+      mergedNewsMap.set(item.id, item);
+    }
+    for (const sItem of Array.isArray(seededNews) ? seededNews : []) {
+      if (!sItem || !sItem.id) continue;
+      const cur = mergedNewsMap.get(sItem.id);
+      if (cur) {
+        mergedNewsMap.set(sItem.id, {
+          ...sItem,
+          ...cur,
+          pinned: Boolean(cur.pinned),
+          translations: { ...(sItem.translations || {}), ...(cur.translations || {}) },
+        });
+      } else {
+        mergedNewsMap.set(sItem.id, sItem);
+      }
+    }
+    const nextNewsList = sortNewsArchive(Array.from(mergedNewsMap.values())).slice(0, 60);
+    await writeStore('remote_news', NEWS_FILE, nextNewsList);
+    await writeStore('news_schema_version', NEWS_VERSION_FILE, NEWS_SCHEMA_VERSION);
     global.__cachedLiveNews = null;
     global.__cachedLiveNewsAt = 0;
     lastOfficialNewsSyncAt = 0;
