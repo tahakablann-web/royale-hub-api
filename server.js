@@ -769,6 +769,72 @@ function mapTranslateTargetLang(langCode) {
   return lower.split('-')[0] || 'en';
 }
 
+async function translateChunkGoogle(chunk, sl, tl) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 3500) : null;
+  try {
+    const apiUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
+      sl
+    )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(chunk)}`;
+    const resp = await fetch(apiUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!resp.ok) return null;
+    const json = await resp.json();
+    if (!Array.isArray(json?.[0])) return null;
+    const translated = json[0].map((seg) => (Array.isArray(seg) ? String(seg[0] || '') : '')).join('');
+    return translated.trim() ? translated : null;
+  } catch (err) {
+    logServerNonFatal('news-translate-google', err);
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function translateChunkMyMemory(chunk, sl, tl) {
+  const mmLang = (c) => (c === 'iw' ? 'he' : c);
+  const subChunks = [];
+  let rem = String(chunk || '').trim();
+  while (rem.length > 0) {
+    if (rem.length <= 450) {
+      subChunks.push(rem);
+      break;
+    }
+    let idx = rem.lastIndexOf(' ', 450);
+    if (idx < 150) idx = 450;
+    subChunks.push(rem.slice(0, idx));
+    rem = rem.slice(idx).trimStart();
+  }
+  const out = [];
+  for (const part of subChunks) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
+    try {
+      const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(part)}&langpair=${encodeURIComponent(
+        `${mmLang(sl)}|${mmLang(tl)}`
+      )}`;
+      const resp = await fetch(url, {
+        headers: { 'User-Agent': 'RoyaleHUB/8.0' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!resp.ok) return null;
+      const json = await resp.json();
+      if (Number(json?.responseStatus) !== 200) return null;
+      const trText = String(json?.responseData?.translatedText || '').trim();
+      if (!trText || /MYMEMORY WARNING/i.test(trText)) return null;
+      out.push(trText);
+    } catch (err) {
+      logServerNonFatal('news-translate-mm', err);
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  return out.join(' ').trim() || null;
+}
+
 async function translatePlainText(text, targetLang, sourceLang = 'en') {
   const clean = String(text || '').trim();
   if (!clean) return '';
@@ -779,41 +845,25 @@ async function translatePlainText(text, targetLang, sourceLang = 'en') {
   const chunks = [];
   let remaining = clean;
   while (remaining.length > 0) {
-    if (remaining.length <= 1200) {
+    if (remaining.length <= 1000) {
       chunks.push(remaining);
       break;
     }
-    let splitIdx = remaining.lastIndexOf('\n', 1200);
-    if (splitIdx < 400) splitIdx = remaining.lastIndexOf(' ', 1200);
-    if (splitIdx < 400) splitIdx = 1200;
+    let splitIdx = remaining.lastIndexOf('\n', 1000);
+    if (splitIdx < 350) splitIdx = remaining.lastIndexOf(' ', 1000);
+    if (splitIdx < 350) splitIdx = 1000;
     chunks.push(remaining.slice(0, splitIdx));
     remaining = remaining.slice(splitIdx).trimStart();
   }
 
   const outParts = [];
   for (const chunk of chunks) {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
-    try {
-      const apiUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
-        sl
-      )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(chunk)}`;
-      const resp = await fetch(apiUrl, {
-        headers: { 'User-Agent': 'RoyaleHUB/8.0' },
-        ...(controller ? { signal: controller.signal } : {}),
-      });
-      if (!resp.ok) return null;
-      const json = await resp.json();
-      if (!Array.isArray(json?.[0])) return null;
-      const translated = json[0].map((seg) => (Array.isArray(seg) ? String(seg[0] || '') : '')).join('');
-      if (!translated.trim()) return null;
-      outParts.push(translated);
-    } catch (err) {
-      logServerNonFatal('news-translate', err);
-      return null;
-    } finally {
-      if (timer) clearTimeout(timer);
+    let translated = await translateChunkGoogle(chunk, sl, tl);
+    if (!translated) {
+      translated = await translateChunkMyMemory(chunk, sl, tl);
     }
+    if (!translated) return null;
+    outParts.push(translated);
   }
   return outParts.join('\n').trim();
 }
@@ -835,19 +885,29 @@ async function translateNewsItemToLang(item, targetLang) {
       : item.highlightsEn || item.highlights
     : [];
 
-  const sep = '\n<<<RH_SEP>>>\n';
-  const batchInput = [baseTitle, baseSummary, ...(baseHighlights.slice(0, 6))].join(sep);
-  const translatedBatch = await translatePlainText(batchInput, tl, srcLang);
-  if (!translatedBatch) return false;
+  const [trTitleRaw, trSummaryRaw] = await Promise.all([
+    translatePlainText(baseTitle, tl, srcLang),
+    baseSummary && baseSummary !== baseTitle
+      ? translatePlainText(baseSummary.slice(0, 440), tl, srcLang)
+      : Promise.resolve(''),
+  ]);
+  if (!trTitleRaw && !trSummaryRaw) return false;
 
-  const parts = translatedBatch.split(/<<<RH_SEP>>>/i).map((s) => s.trim());
-  const trTitle = parts[0] || baseTitle;
-  const trSummary = parts[1] || baseSummary;
-  const trHighlights = parts.slice(2).filter(Boolean);
+  const trTitle = trTitleRaw || baseTitle;
+  const trSummary = trSummaryRaw || baseSummary;
+
+  let trHighlights = baseHighlights;
+  if (baseHighlights.length > 0) {
+    const hlAttempt = await translatePlainText(baseHighlights.slice(0, 4).join('\n'), tl, srcLang);
+    if (hlAttempt) {
+      const splitHl = hlAttempt.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      if (splitHl.length > 0) trHighlights = splitHl;
+    }
+  }
 
   let trFull = trSummary;
   if (baseFull && baseFull !== baseSummary) {
-    const fullAttempt = await translatePlainText(baseFull.slice(0, 3600), tl, srcLang);
+    const fullAttempt = await translatePlainText(baseFull.slice(0, 2600), tl, srcLang);
     if (fullAttempt) trFull = fullAttempt;
   }
 
@@ -858,7 +918,7 @@ async function translateNewsItemToLang(item, targetLang) {
     title: trTitle,
     summary: trSummary,
     fullContent: trFull,
-    highlights: trHighlights.length > 0 ? trHighlights : baseHighlights,
+    highlights: trHighlights,
     translatedAt: new Date().toISOString(),
   };
   if (tl === 'en') {
