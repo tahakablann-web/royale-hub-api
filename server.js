@@ -668,11 +668,12 @@ if (process.env.NODE_ENV === 'production' && !HAS_RECOVERY_SECRET) {
   );
 }
 
-function deriveRecoveryCipherKey(salt) {
-  if (!RECOVERY_KEY_SEED) return null;
+function deriveRecoveryCipherKey(salt, seedOverride = '') {
+  const seed = seedOverride || RECOVERY_KEY_SEED;
+  if (!seed) return null;
   return crypto
     .createHash('sha256')
-    .update(`${RECOVERY_KEY_SEED}:${String(salt || '')}`)
+    .update(`${seed}:${String(salt || '')}`)
     .digest();
 }
 
@@ -689,26 +690,40 @@ function encryptRecoveryWord(word, salt) {
 }
 
 function decryptRecoveryWord(payload, salt) {
-  try {
-    const parts = String(payload || '').split(':');
-    if (parts.length !== 3) return null;
-    const [ivHex, tagHex, dataHex] = parts;
-    const key = deriveRecoveryCipherKey(salt);
-    if (!key) return null;
-    const decipher = crypto.createDecipheriv(
-      'aes-256-gcm',
-      key,
-      Buffer.from(ivHex, 'hex')
-    );
-    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-    const decrypted = Buffer.concat([
-      decipher.update(Buffer.from(dataHex, 'hex')),
-      decipher.final(),
-    ]);
-    return decrypted.toString('utf8');
-  } catch (e) {
-    return null;
+  const parts = String(payload || '').split(':');
+  if (parts.length !== 3) return null;
+  const [ivHex, tagHex, dataHex] = parts;
+  const candidateSeeds = Array.from(
+    new Set(
+      [
+        RECOVERY_KEY_SEED,
+        process.env.RECOVERY_ENC_SECRET,
+        process.env.SESSION_SECRET,
+        process.env.NODE_ENV !== 'production' ? 'royale-hub-recovery-aes-v1-seed' : '',
+      ].filter(Boolean)
+    )
+  );
+  for (const seed of candidateSeeds) {
+    try {
+      const key = deriveRecoveryCipherKey(salt, seed);
+      if (!key) continue;
+      const decipher = crypto.createDecipheriv(
+        'aes-256-gcm',
+        key,
+        Buffer.from(ivHex, 'hex')
+      );
+      decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+      const decrypted = Buffer.concat([
+        decipher.update(Buffer.from(dataHex, 'hex')),
+        decipher.final(),
+      ]);
+      const out = decrypted.toString('utf8');
+      if (out) return out;
+    } catch (e) {
+      // Try next candidate seed
+    }
   }
+  return null;
 }
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 gün
@@ -2975,9 +2990,9 @@ const server = http.createServer(async (req, res) => {
           createdAt: new Date().toISOString(),
         };
         list.unshift(ticket);
-        writeStore('support_tickets', SUPPORT_FILE, list.slice(0, 200));
+        await writeStore('support_tickets', SUPPORT_FILE, list.slice(0, 200));
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ ok: true, ticketId: ticket.id }));
+        return res.end(JSON.stringify({ ok: true, ticketId: ticket.id, ticket }));
       } catch (e) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
@@ -3090,6 +3105,7 @@ const server = http.createServer(async (req, res) => {
         trackedTag: crMeta.tag,
         tagVerified,
         hasRecovery: true,
+        hasEncryptedRecovery: Boolean(recoveryEncrypted),
         isPro: false,
         proExpiresAt: null,
         isAdmin: tagVerified,
@@ -3170,6 +3186,7 @@ const server = http.createServer(async (req, res) => {
         clanName: found.clanName || null,
         blockedAuthors: Array.isArray(found.blockedAuthors) ? found.blockedAuthors : [],
         hasRecovery: Boolean(found.recoveryHash),
+        hasEncryptedRecovery: Boolean(found.recoveryEncrypted),
         isPro: hasProAccess(found),
         proExpiresAt: found.proExpiresAt || null,
         isAdmin: isUserAdmin(found),
@@ -3204,8 +3221,12 @@ const server = http.createServer(async (req, res) => {
       return { status: 401, error: 'WRONG_RECOVERY' };
     }
     found.passwordHash = await hashPinAsync(newPassword, found.salt);
+    if (!found.recoveryEncrypted) {
+      const backfilled = encryptRecoveryWord(recoveryAnswer, found.salt);
+      if (backfilled) found.recoveryEncrypted = backfilled;
+    }
     users[idx] = found;
-    writeStore('auth_users', USERS_FILE, users);
+    await writeStore('auth_users', USERS_FILE, users);
     if (invalidateAllSessions) {
       const sessions = readStore('auth_sessions', SESSIONS_FILE, {});
       const cleanedSessions = {};
@@ -3348,9 +3369,30 @@ const server = http.createServer(async (req, res) => {
         found.recoveryEncrypted = recoveryEncrypted;
       }
       users[idx] = found;
-      writeStore('auth_users', USERS_FILE, users);
+      await writeStore('auth_users', USERS_FILE, users);
+      const sessions = { ...readStore('auth_sessions', SESSIONS_FILE, {}) };
+      let sessUpdated = false;
+      Object.keys(sessions).forEach((tok) => {
+        if (sessions[tok]?.userId === found.userId) {
+          sessions[tok] = {
+            ...sessions[tok],
+            hasRecovery: true,
+            hasEncryptedRecovery: Boolean(found.recoveryEncrypted),
+          };
+          sessUpdated = true;
+        }
+      });
+      if (sessUpdated) {
+        await writeStore('auth_sessions', SESSIONS_FILE, sessions);
+      }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true, hasRecovery: true }));
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          hasRecovery: true,
+          hasEncryptedRecovery: Boolean(found.recoveryEncrypted),
+        })
+      );
     } catch (e) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
@@ -3923,7 +3965,7 @@ const server = http.createServer(async (req, res) => {
         writeStore('global_chat', GLOBAL_CHAT_FILE, chatMessages);
       }
       const adminReports = [...readStore('admin_reports', ADMIN_REPORTS_FILE, [])];
-      adminReports.unshift({
+      const newReport = {
         id: 'rep-' + Date.now(),
         type: 'chat',
         targetId: parsed.messageId || null,
@@ -3935,11 +3977,12 @@ const server = http.createServer(async (req, res) => {
         reportedByName: reporter?.displayName || 'Kullanıcı',
         reportedByTag: reporter?.tag || null,
         createdAt: new Date().toISOString(),
-      });
-      writeStore('admin_reports', ADMIN_REPORTS_FILE, adminReports.slice(0, 500));
+      };
+      adminReports.unshift(newReport);
+      await writeStore('admin_reports', ADMIN_REPORTS_FILE, adminReports.slice(0, 500));
 
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true }));
+      return res.end(JSON.stringify({ ok: true, report: newReport }));
     } catch (e) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
@@ -4172,7 +4215,7 @@ const server = http.createServer(async (req, res) => {
         writeStore('deck_shares', DECK_SHARES_FILE, shares);
       }
       const adminReports = [...readStore('admin_reports', ADMIN_REPORTS_FILE, [])];
-      adminReports.unshift({
+      const newReport = {
         id: 'rep-' + Date.now(),
         type: 'deck_share',
         targetId: parsed.deckShareId || null,
@@ -4184,11 +4227,12 @@ const server = http.createServer(async (req, res) => {
         reportedByName: reporter?.displayName || 'Kullanıcı',
         reportedByTag: reporter?.tag || null,
         createdAt: new Date().toISOString(),
-      });
-      writeStore('admin_reports', ADMIN_REPORTS_FILE, adminReports.slice(0, 500));
+      };
+      adminReports.unshift(newReport);
+      await writeStore('admin_reports', ADMIN_REPORTS_FILE, adminReports.slice(0, 500));
 
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true }));
+      return res.end(JSON.stringify({ ok: true, report: newReport }));
     } catch (e) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
