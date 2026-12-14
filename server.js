@@ -533,8 +533,512 @@ function writeStore(storeKey, filePath, data) {
   });
 }
 
-const NEWS_SCHEMA_VERSION = 4;
+const NEWS_SCHEMA_VERSION = 5;
 const NEWS_VERSION_FILE = path.join(DATA_DIR, 'news-version.json');
+const CLASH_BLOG_URL = 'https://supercell.com/en/games/clashroyale/blog/';
+const NEWS_SYNC_INTERVAL_MS = 25 * 60 * 1000;
+const NEWS_CATEGORY_META = {
+  announcement: {
+    key: 'announcement',
+    tagTr: '📢 UYGULAMA DUYURUSU',
+    tagEn: '📢 APP ANNOUNCEMENT',
+    color: '#FFB800',
+  },
+  balance: {
+    key: 'balance',
+    tagTr: '⚖️ DENGE & GÜNCELLEME',
+    tagEn: '⚖️ BALANCE & UPDATE',
+    color: '#38BDF8',
+  },
+  season: {
+    key: 'season',
+    tagTr: '🏆 SEZON & ETKİNLİK',
+    tagEn: '🏆 SEASON & EVENT',
+    color: '#D946EF',
+  },
+  maintenance: {
+    key: 'maintenance',
+    tagTr: '🛠️ BAKIM / SUNUCU',
+    tagEn: '🛠️ MAINTENANCE / SERVER',
+    color: '#F97316',
+  },
+};
+
+const NEWS_LOCALE_TAG_MAP = {
+  tr: {
+    announcement: '📢 UYGULAMA DUYURUSU',
+    balance: '⚖️ DENGE & GÜNCELLEME',
+    season: '🏆 SEZON & ETKİNLİK',
+    maintenance: '🛠️ BAKIM / SUNUCU',
+  },
+  en: {
+    announcement: '📢 APP ANNOUNCEMENT',
+    balance: '⚖️ BALANCE & UPDATE',
+    season: '🏆 SEASON & EVENT',
+    maintenance: '🛠️ MAINTENANCE / SERVER',
+  },
+  es: {
+    announcement: '📢 ANUNCIO',
+    balance: '⚖️ EQUILIBRIO',
+    season: '🏆 TEMPORADA Y EVENTO',
+    maintenance: '🛠️ MANTENIMIENTO',
+  },
+  pt: {
+    announcement: '📢 ANÚNCIO',
+    balance: '⚖️ BALANCEAMENTO',
+    season: '🏆 TEMPORADA E EVENTO',
+    maintenance: '🛠️ MANUTENÇÃO',
+  },
+  de: {
+    announcement: '📢 ANKÜNDIGUNG',
+    balance: '⚖️ BALANCE-UPDATE',
+    season: '🏆 SAISON & EVENT',
+    maintenance: '🛠️ WARTUNG',
+  },
+  fr: {
+    announcement: '📢 ANNONCE',
+    balance: '⚖️ ÉQUILIBRAGE',
+    season: '🏆 SAISON & ÉVÉNEMENT',
+    maintenance: '🛠️ MAINTENANCE',
+  },
+  ru: {
+    announcement: '📢 ОБЪЯВЛЕНИЕ',
+    balance: '⚖️ БАЛАНС И ОБНОВЛЕНИЕ',
+    season: '🏆 СЕЗОН И СОБЫТИЕ',
+    maintenance: '🛠️ ТЕХРАБОТЫ',
+  },
+  ar: {
+    announcement: '📢 إعلان التطبيق',
+    balance: '⚖️ تحديث التوازن',
+    season: '🏆 الموسم والفعالية',
+    maintenance: '🛠️ الصيانة والخادم',
+  },
+  fa: {
+    announcement: '📢 اطلاعیه برنامه',
+    balance: '⚖️ تغییرات تعادل',
+    season: '🏆 فصل و رویداد',
+    maintenance: '🛠️ تعمیر و نگهداری',
+  },
+};
+
+function normalizeNewsCategory(rawCategory, rawTag = '', rawTitle = '', rawLink = '') {
+  const direct = String(rawCategory || '').trim().toLowerCase();
+  if (NEWS_CATEGORY_META[direct]) return direct;
+  const hay = `${direct} ${rawTag} ${rawTitle} ${rawLink}`.toLowerCase();
+  if (/(maintenance|bak[ıi]m|sunucu|end-of-support|end of support|older devices|server|outage|bugfix|fix)/i.test(hay)) {
+    return 'maintenance';
+  }
+  if (/(balance|denge|buff|nerf|patch|rework)/i.test(hay)) {
+    return 'balance';
+  }
+  if (/(duyuru|announcement|royalehub|royale hub|app update|pro\b)/i.test(hay)) {
+    return 'announcement';
+  }
+  if (/(season|sezon|turnuva|tournament|etkinlik|event|challenge|mücadele|crown|holiday|merge-tactics|merge tactics|release-notes|update|güncelleme)/i.test(hay)) {
+    return 'season';
+  }
+  return 'season';
+}
+
+function getLocalizedCategoryTag(categoryKey, targetLang = 'en', fallbackTag = '') {
+  const cat = NEWS_CATEGORY_META[categoryKey] ? categoryKey : 'season';
+  const normLang = String(targetLang || 'en').trim().toLowerCase().split('-')[0];
+  const mapped = NEWS_LOCALE_TAG_MAP[normLang]?.[cat];
+  if (mapped) return mapped;
+  return normLang === 'tr' ? NEWS_CATEGORY_META[cat].tagTr : NEWS_CATEGORY_META[cat].tagEn || fallbackTag;
+}
+
+function sortNewsArchive(list) {
+  if (!Array.isArray(list)) return [];
+  return [...list].sort((a, b) => {
+    const pinDiff = (b?.pinned ? 1 : 0) - (a?.pinned ? 1 : 0);
+    if (pinDiff !== 0) return pinDiff;
+    const ta = new Date(a?.publishedAt || 0).getTime();
+    const tb = new Date(b?.publishedAt || 0).getTime();
+    const safeA = Number.isFinite(ta) ? ta : 0;
+    const safeB = Number.isFinite(tb) ? tb : 0;
+    return safeB - safeA;
+  });
+}
+
+function extractRichTextNodes(node) {
+  if (!node) return '';
+  if (Array.isArray(node)) {
+    return node.map((child) => extractRichTextNodes(child)).join('');
+  }
+  if (node.nodeType === 'text') {
+    return String(node.value || '');
+  }
+  const inner = Array.isArray(node.content)
+    ? node.content.map((child) => extractRichTextNodes(child)).join('')
+    : '';
+  const type = String(node.nodeType || '');
+  if (type === 'list-item') {
+    const clean = inner.trim();
+    return clean ? `• ${clean}\n` : '';
+  }
+  if (
+    type === 'paragraph' ||
+    type.startsWith('heading-') ||
+    type === 'blockquote' ||
+    type === 'unordered-list' ||
+    type === 'ordered-list'
+  ) {
+    const clean = inner.trim();
+    return clean ? `${clean}\n\n` : '';
+  }
+  return inner;
+}
+
+function extractSupercellArticleContent(pageProps, listArticle = {}) {
+  const sections = [];
+  const highlights = [];
+  const blocks = Array.isArray(pageProps?.bodyCollection) ? pageProps.bodyCollection : [];
+
+  for (const blk of blocks) {
+    if (!blk || typeof blk !== 'object') continue;
+    const bTitle = String(blk.title || '').trim();
+    if (blk.__typename === 'FeatureBlock') {
+      const fText = extractRichTextNodes(blk.featureText?.json).trim();
+      if (bTitle && fText) {
+        sections.push(`${bTitle}\n${fText}`);
+        const firstLine = fText.split(/\r?\n/)[0]?.trim() || '';
+        if (highlights.length < 6) {
+          highlights.push(firstLine ? `• ${bTitle}: ${firstLine}` : `• ${bTitle}`);
+        }
+      } else if (bTitle) {
+        sections.push(bTitle);
+        if (highlights.length < 6) highlights.push(`• ${bTitle}`);
+      } else if (fText) {
+        sections.push(fText);
+      }
+    } else {
+      const tText = extractRichTextNodes(blk.text?.json).trim();
+      const combined = [bTitle, tText].filter(Boolean).join('\n').trim();
+      if (combined) {
+        sections.push(combined);
+      }
+    }
+  }
+
+  const fullContent = sections
+    .join('\n\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+    .slice(0, 6500);
+
+  let summary = String(
+    pageProps?.openGraph?.description || listArticle?.descriptionForNewsArchive || ''
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (summary.length < 70 && fullContent) {
+    const cleanBody = fullContent.replace(/\s+/g, ' ').trim();
+    if (cleanBody.length > summary.length) {
+      summary = cleanBody.slice(0, 260);
+      if (cleanBody.length > 260) summary += '...';
+    }
+  }
+  if (!summary) {
+    summary = String(pageProps?.title || listArticle?.title || 'Clash Royale official update').trim();
+  }
+
+  const imageUrl =
+    listArticle?.thumbnail?.imgUrl ||
+    pageProps?.openGraph?.image ||
+    pageProps?.hero ||
+    '';
+
+  return {
+    fullContent: fullContent || summary,
+    summary,
+    highlights: highlights.slice(0, 6),
+    imageUrl: typeof imageUrl === 'string' && /^https?:\/\//i.test(imageUrl) ? imageUrl : '',
+    publishedAt: pageProps?.publishDate || listArticle?.publishDate || new Date().toISOString(),
+    title: String(pageProps?.title || listArticle?.title || '').trim(),
+  };
+}
+
+function mapTranslateTargetLang(langCode) {
+  const raw = String(langCode || 'en').trim();
+  const lower = raw.toLowerCase();
+  if (lower === 'zh-cn' || lower === 'zh-hans' || lower === 'zh') return 'zh-CN';
+  if (lower === 'zh-tw' || lower === 'zh-hant') return 'zh-TW';
+  if (lower === 'iw' || lower === 'he') return 'iw';
+  return lower.split('-')[0] || 'en';
+}
+
+async function translatePlainText(text, targetLang, sourceLang = 'en') {
+  const clean = String(text || '').trim();
+  if (!clean) return '';
+  const tl = mapTranslateTargetLang(targetLang);
+  const sl = mapTranslateTargetLang(sourceLang);
+  if (!tl || tl === sl) return clean;
+
+  const chunks = [];
+  let remaining = clean;
+  while (remaining.length > 0) {
+    if (remaining.length <= 1200) {
+      chunks.push(remaining);
+      break;
+    }
+    let splitIdx = remaining.lastIndexOf('\n', 1200);
+    if (splitIdx < 400) splitIdx = remaining.lastIndexOf(' ', 1200);
+    if (splitIdx < 400) splitIdx = 1200;
+    chunks.push(remaining.slice(0, splitIdx));
+    remaining = remaining.slice(splitIdx).trimStart();
+  }
+
+  const outParts = [];
+  for (const chunk of chunks) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
+    try {
+      const apiUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(
+        sl
+      )}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(chunk)}`;
+      const resp = await fetch(apiUrl, {
+        headers: { 'User-Agent': 'RoyaleHUB/8.0' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (!resp.ok) return null;
+      const json = await resp.json();
+      if (!Array.isArray(json?.[0])) return null;
+      const translated = json[0].map((seg) => (Array.isArray(seg) ? String(seg[0] || '') : '')).join('');
+      if (!translated.trim()) return null;
+      outParts.push(translated);
+    } catch (err) {
+      logServerNonFatal('news-translate', err);
+      return null;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  return outParts.join('\n').trim();
+}
+
+async function translateNewsItemToLang(item, targetLang) {
+  if (!item) return false;
+  const tl = String(targetLang || 'en').trim().toLowerCase();
+  const srcLang = String(item.sourceLang || 'en').trim().toLowerCase();
+  if (!tl || tl === srcLang) return false;
+  if (tl === 'en' && item.titleEn && item.summaryEn) return false;
+  if (item.translations?.[tl]?.title && item.translations?.[tl]?.summary) return false;
+
+  const baseTitle = srcLang === 'tr' ? item.title : item.titleEn || item.title;
+  const baseSummary = srcLang === 'tr' ? item.summary : item.summaryEn || item.summary;
+  const baseFull = srcLang === 'tr' ? item.fullContent || baseSummary : item.fullContentEn || item.fullContent || baseSummary;
+  const baseHighlights = Array.isArray(srcLang === 'tr' ? item.highlights : item.highlightsEn || item.highlights)
+    ? srcLang === 'tr'
+      ? item.highlights
+      : item.highlightsEn || item.highlights
+    : [];
+
+  const sep = '\n<<<RH_SEP>>>\n';
+  const batchInput = [baseTitle, baseSummary, ...(baseHighlights.slice(0, 6))].join(sep);
+  const translatedBatch = await translatePlainText(batchInput, tl, srcLang);
+  if (!translatedBatch) return false;
+
+  const parts = translatedBatch.split(/<<<RH_SEP>>>/i).map((s) => s.trim());
+  const trTitle = parts[0] || baseTitle;
+  const trSummary = parts[1] || baseSummary;
+  const trHighlights = parts.slice(2).filter(Boolean);
+
+  let trFull = trSummary;
+  if (baseFull && baseFull !== baseSummary) {
+    const fullAttempt = await translatePlainText(baseFull.slice(0, 3600), tl, srcLang);
+    if (fullAttempt) trFull = fullAttempt;
+  }
+
+  if (!item.translations || typeof item.translations !== 'object') {
+    item.translations = {};
+  }
+  item.translations[tl] = {
+    title: trTitle,
+    summary: trSummary,
+    fullContent: trFull,
+    highlights: trHighlights.length > 0 ? trHighlights : baseHighlights,
+    translatedAt: new Date().toISOString(),
+  };
+  if (tl === 'en') {
+    item.titleEn = trTitle;
+    item.summaryEn = trSummary;
+    item.fullContentEn = trFull;
+    if (trHighlights.length > 0) item.highlightsEn = trHighlights;
+  }
+  return true;
+}
+
+let newsSyncInFlight = null;
+let lastOfficialNewsSyncAt = 0;
+
+async function syncOfficialClashRoyaleNews({ force = false, prewarmLangs = ['tr'] } = {}) {
+  const nowMs = Date.now();
+  if (!force && lastOfficialNewsSyncAt > 0 && nowMs - lastOfficialNewsSyncAt < NEWS_SYNC_INTERVAL_MS - 30000) {
+    return readStore('remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS);
+  }
+  if (newsSyncInFlight) return newsSyncInFlight;
+
+  newsSyncInFlight = (async () => {
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
+      let html = '';
+      try {
+        const res = await fetch(CLASH_BLOG_URL, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; RoyaleHUB/8.0)' },
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (!res.ok) throw new Error(`BLOG_HTTP_${res.status}`);
+        html = await res.text();
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+
+      const nextDataMatch = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+      if (!nextDataMatch) throw new Error('BLOG_NEXT_DATA_MISSING');
+      const nextJson = JSON.parse(nextDataMatch[1]);
+      const rawArticles = nextJson?.props?.pageProps?.articles;
+      if (!Array.isArray(rawArticles) || rawArticles.length === 0) {
+        throw new Error('BLOG_ARTICLES_EMPTY');
+      }
+
+      const existingArchive = readStore('remote_news', NEWS_FILE, []);
+      const existingById = new Map(
+        (Array.isArray(existingArchive) ? existingArchive : [])
+          .filter((item) => item && item.id)
+          .map((item) => [String(item.id), item])
+      );
+
+      const topArticles = rawArticles.slice(0, 10);
+      const fetchedOfficial = [];
+
+      for (let i = 0; i < topArticles.length; i += 3) {
+        const chunk = topArticles.slice(i, i + 3);
+        const batchResults = await Promise.all(
+          chunk.map(async (art) => {
+            const linkPath = String(art?.linkUrl || '').trim();
+            if (!linkPath) return null;
+            const slugParts = linkPath.split('/').filter(Boolean);
+            const slug = slugParts.slice(-2).join('-') || slugParts[slugParts.length - 1] || `art-${i}`;
+            const id = `sc-blog-${slug.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 72)}`;
+            const existing = existingById.get(id);
+            const sourceUrl = linkPath.startsWith('http') ? linkPath : `https://supercell.com${linkPath}`;
+
+            if (
+              !force &&
+              existing &&
+              existing.fullContent &&
+              existing.imageUrl &&
+              existing.publishedAt === art.publishDate
+            ) {
+              return existing;
+            }
+
+            let parsedDetail = null;
+            const artCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            const artTimer = artCtrl ? setTimeout(() => artCtrl.abort(), 8000) : null;
+            try {
+              const artRes = await fetch(sourceUrl, {
+                headers: { 'User-Agent': 'Mozilla/5.0 (compatible; RoyaleHUB/8.0)' },
+                ...(artCtrl ? { signal: artCtrl.signal } : {}),
+              });
+              if (artRes.ok) {
+                const artHtml = await artRes.text();
+                const artMatch = artHtml.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+                if (artMatch) {
+                  const artJson = JSON.parse(artMatch[1]);
+                  parsedDetail = extractSupercellArticleContent(artJson?.props?.pageProps, art);
+                }
+              }
+            } catch (e) {
+              logServerNonFatal('news-article', e);
+            } finally {
+              if (artTimer) clearTimeout(artTimer);
+            }
+
+            const title = parsedDetail?.title || String(art?.title || '').trim();
+            if (!title) return null;
+            const cat = normalizeNewsCategory('', art?.category || '', title, linkPath);
+            const catMeta = NEWS_CATEGORY_META[cat] || NEWS_CATEGORY_META.season;
+            const summary =
+              parsedDetail?.summary ||
+              String(art?.descriptionForNewsArchive || title).trim();
+            const fullContent = parsedDetail?.fullContent || summary;
+            const imageUrl =
+              parsedDetail?.imageUrl ||
+              (typeof art?.thumbnail?.imgUrl === 'string' ? art.thumbnail.imgUrl : '');
+            const publishedAt = parsedDetail?.publishedAt || art?.publishDate || new Date().toISOString();
+
+            return {
+              id,
+              source: 'supercell_blog',
+              sourceLang: 'en',
+              category: cat,
+              pinned: Boolean(existing?.pinned),
+              tag: catMeta.tagTr,
+              tagEn: catMeta.tagEn,
+              tagColor: catMeta.color,
+              publishedAt,
+              title,
+              titleEn: title,
+              summary,
+              summaryEn: summary,
+              fullContent,
+              fullContentEn: fullContent,
+              highlights: parsedDetail?.highlights || [],
+              highlightsEn: parsedDetail?.highlights || [],
+              imageUrl,
+              sourceUrl,
+              translations: existing?.translations || {},
+            };
+          })
+        );
+        for (const item of batchResults) {
+          if (item) fetchedOfficial.push(item);
+        }
+      }
+
+      if (fetchedOfficial.length > 0) {
+        for (const preLang of prewarmLangs) {
+          if (!preLang || preLang === 'en') continue;
+          const untranslated = fetchedOfficial.filter((it) => !it.translations?.[preLang]?.title).slice(0, 6);
+          for (let j = 0; j < untranslated.length; j += 3) {
+            await Promise.all(
+              untranslated.slice(j, j + 3).map((it) => translateNewsItemToLang(it, preLang))
+            );
+          }
+        }
+
+        const mergedMap = new Map();
+        for (const it of fetchedOfficial) {
+          mergedMap.set(it.id, it);
+        }
+        for (const oldItem of Array.isArray(existingArchive) ? existingArchive : []) {
+          if (!oldItem || !oldItem.id) continue;
+          if (/^news-[123]$/.test(String(oldItem.id))) continue; // Replace stale static Nov seeds with live articles
+          if (!mergedMap.has(oldItem.id)) {
+            mergedMap.set(oldItem.id, oldItem);
+          }
+        }
+        const sortedArchive = sortNewsArchive(Array.from(mergedMap.values())).slice(0, 60);
+        await writeStore('remote_news', NEWS_FILE, sortedArchive);
+        lastOfficialNewsSyncAt = Date.now();
+        return sortedArchive;
+      }
+      lastOfficialNewsSyncAt = Date.now();
+      return existingArchive;
+    } catch (err) {
+      logServerNonFatal('news-sync', err);
+      return readStore('remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS);
+    } finally {
+      newsSyncInFlight = null;
+    }
+  })();
+
+  return newsSyncInFlight;
+}
 
 async function ensureMetaPoolSchemaVersion() {
   const currentVer = Number(readStore('meta_pool_version', META_POOL_VERSION_FILE, 0) || 0);
@@ -557,12 +1061,13 @@ async function ensureMetaPoolSchemaVersion() {
   if (currentNewsVer !== NEWS_SCHEMA_VERSION) {
     const existingNews = readStore('remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS);
     const cleanedNews = Array.isArray(existingNews)
-      ? existingNews.filter((n) => !String(n?.id || '').startsWith('official-'))
-      : DEFAULT_NEWS_ITEMS;
-    writeStore('remote_news', NEWS_FILE, cleanedNews.length > 0 ? cleanedNews : DEFAULT_NEWS_ITEMS);
+      ? existingNews.filter((n) => !String(n?.id || '').startsWith('official-') && !/^news-[123]$/.test(String(n?.id || '')))
+      : [];
+    writeStore('remote_news', NEWS_FILE, cleanedNews);
     writeStore('news_schema_version', NEWS_VERSION_FILE, NEWS_SCHEMA_VERSION);
     global.__cachedLiveNews = null;
     global.__cachedLiveNewsAt = 0;
+    lastOfficialNewsSyncAt = 0;
   }
 }
 
@@ -4476,38 +4981,95 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const parsed = await readPostBody(req);
+      const category = normalizeNewsCategory(parsed.category, parsed.tag, parsed.title);
+      const catMeta = NEWS_CATEGORY_META[category] || NEWS_CATEGORY_META.announcement;
+      const pinned = Boolean(parsed.pinned);
+      const sourceLang = String(parsed.lang || 'tr').trim().toLowerCase() || 'tr';
       const title = String(parsed.title || '').trim().slice(0, 140);
-      const summary = String(parsed.summary || '').trim().slice(0, 600);
-      const tag = String(parsed.tag || '📢 ANNOUNCEMENT').trim().slice(0, 40);
-      const titleEn = String(parsed.titleEn || title).trim().slice(0, 140);
-      const summaryEn = String(parsed.summaryEn || summary).trim().slice(0, 600);
-      const tagEn = String(parsed.tagEn || tag).trim().slice(0, 40);
-      if (title.length < 3 || summary.length < 5) {
+      const rawSummary = String(parsed.summary || '').trim().slice(0, 2000);
+      const fullContent = String(parsed.fullContent || rawSummary).trim().slice(0, 4000);
+      const summary = rawSummary.length > 360 ? `${rawSummary.slice(0, 357)}...` : rawSummary;
+      const customTag = String(parsed.tag || '').trim().slice(0, 40);
+      const tag = customTag || (sourceLang === 'tr' ? catMeta.tagTr : catMeta.tagEn);
+      const tagEn = customTag || catMeta.tagEn;
+      const imageUrl =
+        typeof parsed.imageUrl === 'string' && /^https?:\/\//i.test(parsed.imageUrl.trim())
+          ? parsed.imageUrl.trim().slice(0, 500)
+          : '';
+      const sourceUrl =
+        typeof parsed.sourceUrl === 'string' && /^https?:\/\//i.test(parsed.sourceUrl.trim())
+          ? parsed.sourceUrl.trim().slice(0, 500)
+          : '';
+
+      if (title.length < 3 || rawSummary.length < 5) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'NEWS_FIELDS_REQUIRED' }));
       }
-      const existing = readStore('remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS);
+      const existing = readStore('remote_news', NEWS_FILE, []);
       const nowIso = new Date().toISOString();
       const entry = {
         id: 'news-' + Date.now(),
+        isAdmin: true,
+        source: 'admin',
+        sourceLang,
+        category,
+        pinned,
         tag,
         tagEn,
-        tagColor: '#FFB800',
+        tagColor: catMeta.color,
         publishedAt: nowIso,
         date: new Date(nowIso).toLocaleString('tr-TR'),
         dateEn: new Date(nowIso).toLocaleString('en-US'),
         title,
-        titleEn,
+        titleEn: String(parsed.titleEn || '').trim().slice(0, 140) || (sourceLang === 'en' ? title : ''),
         summary,
-        summaryEn,
+        summaryEn: String(parsed.summaryEn || '').trim().slice(0, 600) || (sourceLang === 'en' ? summary : ''),
+        fullContent,
+        fullContentEn: String(parsed.fullContentEn || '').trim().slice(0, 4000) || (sourceLang === 'en' ? fullContent : ''),
+        imageUrl,
+        sourceUrl,
         highlights: [],
         highlightsEn: [],
+        translations: {},
       };
-      const updated = [entry, ...(Array.isArray(existing) ? existing : DEFAULT_NEWS_ITEMS)].slice(0, 40);
-      writeStore('remote_news', NEWS_FILE, updated);
+      const altLang = sourceLang === 'en' ? 'tr' : 'en';
+      await translateNewsItemToLang(entry, altLang).catch((err) => logServerNonFatal('admin-news-tr', err));
+
+      const updated = sortNewsArchive([entry, ...(Array.isArray(existing) ? existing : [])]).slice(0, 60);
+      await writeStore('remote_news', NEWS_FILE, updated);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ ok: true, item: entry, items: updated }));
     } catch (e) {
+      logServerNonFatal('admin-news-add', e);
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
+  }
+
+  if (url.pathname === '/api/admin/news/pin' && req.method === 'POST') {
+    const adminUser = getAuthUserFromRequest(req);
+    if (!adminUser?.isAdmin) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'ADMIN_REQUIRED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const newsId = String(parsed.newsId || '').trim();
+      if (!newsId) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'NEWS_ID_REQUIRED' }));
+      }
+      const existing = readStore('remote_news', NEWS_FILE, []);
+      const updated = sortNewsArchive(
+        (Array.isArray(existing) ? existing : []).map((n) =>
+          n && n.id === newsId ? { ...n, pinned: Boolean(parsed.pinned) } : n
+        )
+      );
+      await writeStore('remote_news', NEWS_FILE, updated);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true, items: updated }));
+    } catch (e) {
+      logServerNonFatal('admin-news-pin', e);
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
     }
@@ -4521,14 +5083,15 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const parsed = await readPostBody(req);
-      const existing = readStore('remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS);
-      const updated = (Array.isArray(existing) ? existing : DEFAULT_NEWS_ITEMS).filter(
-        (n) => n.id !== parsed.newsId
+      const existing = readStore('remote_news', NEWS_FILE, []);
+      const updated = sortNewsArchive(
+        (Array.isArray(existing) ? existing : []).filter((n) => n.id !== parsed.newsId)
       );
-      writeStore('remote_news', NEWS_FILE, updated);
+      await writeStore('remote_news', NEWS_FILE, updated);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ ok: true, items: updated }));
     } catch (e) {
+      logServerNonFatal('admin-news-delete', e);
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
     }
@@ -5115,96 +5678,43 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 1.5) UZAKTAN YÖNETİLEBİLİR GÜNCEL HABERLER (/api/news)
+  // 1.5) UZAKTAN YÖNETİLEBİLİR & OTOMATİK CANLI HABERLER (/api/news)
   if (url.pathname === '/api/news' && req.method === 'GET') {
-    const defaultNews = [
-      {
-        id: 'news-1',
-        tag: '🚀 GELECEK GÜNCELLEME',
-        tagEn: '🚀 UPCOMING UPDATE',
-        tagColor: '#FFB800',
-        publishedAt: '2026-11-22T14:30:00+03:00',
-        date: '22 Kasım 2026, Pazar • 14:30',
-        dateEn: 'Nov 22, 2026, Sunday • 14:30',
-        title: 'Yeni Evrimler ve Kule Birliği Dengelemesi Geliyor!',
-        titleEn: 'New Card Evolutions & Tower Troop Balances Incoming!',
-        summary:
-          'Önümüzdeki sezon güncellemesiyle birlikte 2 yeni Kart Evrimi (Evolution) ve Efsaneler Yolu kupa sıfırlaması aktif olacak. Evrim parçalarınızı (Wild Shards) yeni sezon öncesi biriktirmeniz önerilir.',
-        summaryEn:
-          'The upcoming seasonal update introduces 2 new Card Evolutions and a Path of Legends reset. Saving your Evolution Wild Shards before the new season drops is strongly recommended.',
-        highlights: [
-          '⚡ Yeni Evrim Slotları ve Şampiyon dengelemeleri test ediliyor.',
-          '🎁 Kraliyet Turnuvası 10+ galibiyet bonus ödüllerinde Efsanevi Kral Sandığı fırsatı.',
-          '🛡️ Düşük kullanılan bina kartlarına +%6 Can (HP) güçlendirmesi (Buff) bekleniyor.',
-        ],
-        highlightsEn: [
-          '⚡ New Evolution slots and Champion balance tweaks are currently in testing.',
-          '🎁 Global Tournament 10+ win bonus rewards feature Legendary King’s Chests.',
-          '🛡️ Underused defensive buildings are expected to receive a +6% HP buff.',
-        ],
-      },
-      {
-        id: 'news-2',
-        tag: '⚖️ DENGELEME (BUFF / NERF)',
-        tagEn: '⚖️ BALANCE CHANGES',
-        tagColor: '#38BDF8',
-        publishedAt: '2026-11-20T18:15:00+03:00',
-        date: '20 Kasım 2026, Cuma • 18:15',
-        dateEn: 'Nov 20, 2026, Friday • 18:15',
-        title: 'Meta Değişiyor: Güçlenen (Buff) ve Zayıflayan (Nerf) Kartlar',
-        titleEn: 'Meta Shift: Top Buffed & Nerfed Cards Right Now',
-        summary:
-          'Son dengeleme paketi sonrasında Köprü Spam ve Evrimli P.E.K.K.A destelerinin kazanma oranı %61 üzerine çıkarken, ağır iksirli destelerde Yıldırım büyüsü öne geçti.',
-        summaryEn:
-          'Following recent balance adjustments, Bridge Spam and Evo P.E.K.K.A decks surged past a 61% win rate while Lightning dominates heavy Beatdown matchups.',
-        highlights: [
-          '📈 GÜÇLENENLER (BUFF): P.E.K.K.A Evrimi, Koçbaşı, Balıkçı, Bombacı Evrimi.',
-          '📉 ZAYIFLAYANLAR (NERF): Aşırı savunma binaları ve üçlü küçük büyü döngüleri.',
-          '💡 Tavsiye: 20. Arena ve üzerindeyseniz destenizde mutlaka 1 sıfırlama kartı (Çarpma / Elektro Büyücü) bulundurun.',
-        ],
-        highlightsEn: [
-          '📈 WINNERS (BUFFED): Evo P.E.K.K.A, Battle Ram, Fisherman, Evo Bomber.',
-          '📉 LOSERS (NERFED): Passive defensive buildings and triple small-spell cycles.',
-          '💡 Pro Tip: At Arena 20+, always include at least one reset card (Zap / Electro Wizard) in your deck.',
-        ],
-      },
-      {
-        id: 'news-3',
-        tag: '🏆 ETKİNLİK & TURNUVA',
-        tagEn: '🏆 EVENTS & TOURNAMENTS',
-        tagColor: '#D946EF',
-        publishedAt: '2026-11-18T11:00:00+03:00',
-        date: '18 Kasım 2026, Çarşamba • 11:00',
-        dateEn: 'Nov 18, 2026, Wednesday • 11:00',
-        title: 'Küresel Turnuva & İkili İksir Mücadelesi Başlıyor',
-        titleEn: 'Global Tournament & Double Elixir Challenge Live',
-        summary:
-          'Supercell resmi turnuva takvimine göre bu hafta sonu Küresel Turnuva (Global Tournament) ve Özel Evrim Mücadelesi etkinlik sekmesinde açılıyor.',
-        summaryEn:
-          'According to the official tournament schedule, the Global Tournament and Special Evolution Challenge open this weekend in the Events tab.',
-        highlights: [
-          '👑 Küresel Turnuva hedefi: En az 10 galibiyet alarak 500 Taş değerindeki Bonus Ödül Kasasını açmak.',
-          '🔥 Ücretsiz Etkinlik Mağazası (Season Shop) üzerinden 1 adet Evrim Parçası ve 3 adet Kart Kitabı almayı unutmayın!',
-        ],
-        highlightsEn: [
-          '👑 Global Tournament goal: Hit 10+ wins to unlock maximum value on the 500-Gem Bonus Rewards.',
-          '🔥 Remember to claim your monthly Wild Evolution Shard and Magic Books from the Season Shop!',
-        ],
-      },
-    ];
+    const reqLang = String(url.searchParams.get('lang') || 'tr').trim().toLowerCase() || 'tr';
     const wantsNewsRefresh = url.searchParams.get('refresh') === '1';
     const newsRefreshUser = wantsNewsRefresh ? getAuthUserFromRequest(req) : null;
     const forceNewsRefresh =
       wantsNewsRefresh &&
       (Boolean(newsRefreshUser?.isAdmin) || !isRateLimited(req, 'force_refresh_news', 2, 3 * 60 * 1000, newsRefreshUser));
-    const adminOrStored = readStore('remote_news', NEWS_FILE, defaultNews);
+
+    let archive = readStore('remote_news', NEWS_FILE, []);
+    const hasOfficialBlog = Array.isArray(archive) && archive.some((n) => String(n?.id || '').startsWith('sc-blog-'));
+    const cacheStale = !hasOfficialBlog || Date.now() - lastOfficialNewsSyncAt > NEWS_SYNC_INTERVAL_MS;
+
+    if (forceNewsRefresh || !hasOfficialBlog) {
+      archive = await syncOfficialClashRoyaleNews({
+        force: forceNewsRefresh,
+        prewarmLangs: reqLang && reqLang !== 'en' ? [reqLang] : ['tr'],
+      }).catch((err) => {
+        logServerNonFatal('news-route-sync', err);
+        return readStore('remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS);
+      });
+    } else if (cacheStale) {
+      syncOfficialClashRoyaleNews({
+        force: false,
+        prewarmLangs: reqLang && reqLang !== 'en' ? [reqLang] : ['tr'],
+      }).catch((err) => logServerNonFatal('news-bg-sync', err));
+    }
+
     let liveApiItems = [];
     try {
       const nowMs = Date.now();
       if (forceNewsRefresh || !global.__cachedLiveNews || nowMs - (global.__cachedLiveNewsAt || 0) > 15 * 60 * 1000) {
         const built = [];
+        const existingById = new Map(
+          (Array.isArray(archive) ? archive : []).filter((n) => n && n.id).map((n) => [String(n.id), n])
+        );
 
-        // Resmi Supercell Developer API (/globaltournaments, /challenges)
         const [gtRes, chRes] = await Promise.all([
           fetchFromSupercell('/globaltournaments', customKey).catch(() => ({ status: 0, data: null })),
           fetchFromSupercell('/challenges', customKey).catch(() => ({ status: 0, data: null })),
@@ -5213,18 +5723,30 @@ const server = http.createServer(async (req, res) => {
         const tournaments = gtRes?.data?.items || [];
         if (tournaments.length > 0) {
           const gt = tournaments[0];
+          const gtId = `live-gt-${gt.tag || 'current'}`;
+          const prevGt = existingById.get(gtId);
+          const gtPublishedAt = prevGt?.publishedAt || gt.startTime || new Date().toISOString();
           built.push({
-            id: `live-gt-${gt.tag || 'current'}`,
+            id: gtId,
+            source: 'supercell_api',
+            sourceLang: 'tr',
+            category: 'season',
+            pinned: Boolean(prevGt?.pinned),
             tag: '🏆 CANLI KÜRESEL TURNUVA',
             tagEn: '🏆 LIVE GLOBAL TOURNAMENT',
             tagColor: '#FFB800',
-            publishedAt: new Date().toISOString(),
+            publishedAt: gtPublishedAt,
             title: gt.title || 'Küresel Turnuva Aktif!',
             titleEn: gt.title || 'Global Tournament Active!',
             summary: `Resmi Clash Royale API üzerinden canlı alındı. Maksimum kayıp hakkı: ${gt.maxLosses || 5}, seviye sınırı: ${gt.minExpLevel || 1}.`,
             summaryEn: `Fetched live from the official Clash Royale API. Max losses: ${gt.maxLosses || 5}, min king level: ${gt.minExpLevel || 1}.`,
+            fullContent: `Resmi Clash Royale API üzerinden canlı alındı. Oyun Modu: ${gt.gameMode?.name || 'Turnuva Modu'}. Maksimum kayıp hakkı: ${gt.maxLosses || 5}, minimum kral seviyesi: ${gt.minExpLevel || 1}.`,
+            fullContentEn: `Fetched live from the official Clash Royale API. Game Mode: ${gt.gameMode?.name || 'Tournament Mode'}. Max losses: ${gt.maxLosses || 5}, min king level: ${gt.minExpLevel || 1}.`,
             highlights: [`🎮 Oyun Modu: ${gt.gameMode?.name || 'Turnuva Modu'}`],
             highlightsEn: [`🎮 Game Mode: ${gt.gameMode?.name || 'Tournament Mode'}`],
+            imageUrl: prevGt?.imageUrl || '',
+            sourceUrl: 'https://supercell.com/en/games/clashroyale/blog/',
+            translations: prevGt?.translations || {},
           });
         }
 
@@ -5233,69 +5755,143 @@ const server = http.createServer(async (req, res) => {
           const firstGroup = challengeGroups[0];
           const ch = firstGroup?.challenges?.[0];
           if (ch) {
+            const chId = `live-ch-${ch.id || 'current'}`;
+            const prevCh = existingById.get(chId);
+            const chPublishedAt = prevCh?.publishedAt || firstGroup.startTime || new Date().toISOString();
             built.push({
-              id: `live-ch-${ch.id || 'current'}`,
+              id: chId,
+              source: 'supercell_api',
+              sourceLang: 'en',
+              category: 'season',
+              pinned: Boolean(prevCh?.pinned),
               tag: '⚔️ CANLI MÜCADELE & ETKİNLİK',
               tagEn: '⚔️ LIVE CHALLENGE & EVENT',
               tagColor: '#D946EF',
-              publishedAt: new Date().toISOString(),
+              publishedAt: chPublishedAt,
               title: ch.name || 'Özel Mücadele Etkinliği',
               titleEn: ch.name || 'Special Challenge Event',
               summary: ch.description || 'Resmi Clash Royale API üzerinden alınan güncel oyun içi mücadele etkinliği.',
               summaryEn: ch.description || 'Current in-game challenge fetched live from the official Clash Royale API.',
+              fullContent: ch.description || 'Current in-game challenge fetched live from the official Clash Royale API.',
+              fullContentEn: ch.description || 'Current in-game challenge fetched live from the official Clash Royale API.',
               highlights: [`🏅 Hedef Galibiyet: ${ch.maxWins || '-'} • Maksimum Kayıp: ${ch.maxLosses || '-'}`],
               highlightsEn: [`🏅 Max Wins: ${ch.maxWins || '-'} • Max Losses: ${ch.maxLosses || '-'}`],
+              imageUrl: prevCh?.imageUrl || '',
+              sourceUrl: 'https://supercell.com/en/games/clashroyale/blog/',
+              translations: prevCh?.translations || {},
             });
           }
         }
 
         if (built.length > 0) {
-          // Eski haberleri silmeden biriktir ve NEWS_FILE içine kalıcı yaz
           const seenIds = new Set();
           const combinedArchive = [];
-          for (const item of [...built, ...adminOrStored]) {
+          for (const item of [...built, ...(Array.isArray(archive) ? archive : [])]) {
             if (!item || !item.id || seenIds.has(item.id)) continue;
             seenIds.add(item.id);
             combinedArchive.push(item);
           }
-          writeStore('remote_news', NEWS_FILE, combinedArchive.slice(0, 80));
+          archive = sortNewsArchive(combinedArchive).slice(0, 60);
+          await writeStore('remote_news', NEWS_FILE, archive);
           global.__cachedLiveNews = built;
           global.__cachedLiveNewsAt = nowMs;
         }
       }
       liveApiItems = global.__cachedLiveNews || [];
     } catch (liveErr) {
+      logServerNonFatal('news-live-api', liveErr);
       liveApiItems = [];
     }
 
-    const adminFiltered = Array.isArray(adminOrStored)
-      ? adminOrStored.filter((n) => !String(n?.id || '').startsWith('official-'))
-      : adminOrStored;
-    const latestArchive = readStore('remote_news', NEWS_FILE, adminFiltered);
-    const reqLang = String(url.searchParams.get('lang') || '').trim().toLowerCase();
-    const seenFinal = new Set();
-    const items = [];
-    for (const item of [...liveApiItems, ...latestArchive]) {
-      if (!item || !item.id || seenFinal.has(item.id)) continue;
-      if (String(item.id).startsWith('official-')) continue;
-      seenFinal.add(item.id);
-      const { articleUrl: _omitUrl, ...cleanItem } = item;
-      if (reqLang && reqLang !== 'tr') {
-        items.push({
-          ...cleanItem,
-          tag: cleanItem.tagEn || cleanItem.tag,
-          date: cleanItem.dateEn || cleanItem.date,
-          title: cleanItem.titleEn || cleanItem.title,
-          summary: cleanItem.summaryEn || cleanItem.summary,
-          fullContent: cleanItem.fullContentEn || cleanItem.fullContent,
-          highlights: cleanItem.highlightsEn || cleanItem.highlights || [],
-        });
-      } else {
-        items.push(cleanItem);
+    const latestArchive = readStore('remote_news', NEWS_FILE, Array.isArray(archive) && archive.length > 0 ? archive : DEFAULT_NEWS_ITEMS);
+    const mergedMap = new Map();
+    for (const item of [...(Array.isArray(latestArchive) ? latestArchive : []), ...liveApiItems]) {
+      if (!item || !item.id || String(item.id).startsWith('official-')) continue;
+      if (!mergedMap.has(item.id)) {
+        mergedMap.set(item.id, item);
       }
     }
+    const mergedList = sortNewsArchive(Array.from(mergedMap.values()));
+
+    let didTranslateAny = false;
+    const toTranslate = mergedList
+      .filter((it) => {
+        const srcLang = String(it.sourceLang || 'en').toLowerCase();
+        if (!reqLang || reqLang === srcLang) return false;
+        if (reqLang === 'en' && it.titleEn && it.summaryEn) return false;
+        return !it.translations?.[reqLang]?.title;
+      })
+      .slice(0, 8);
+
+    if (toTranslate.length > 0) {
+      for (let i = 0; i < toTranslate.length; i += 4) {
+        const results = await Promise.all(
+          toTranslate.slice(i, i + 4).map((it) => translateNewsItemToLang(it, reqLang))
+        );
+        if (results.some(Boolean)) didTranslateAny = true;
+      }
+      if (didTranslateAny) {
+        await writeStore('remote_news', NEWS_FILE, mergedList.slice(0, 60));
+      }
+    }
+
+    const items = mergedList.map((rawItem) => {
+      const cat = normalizeNewsCategory(rawItem.category, rawItem.tag, rawItem.title, rawItem.sourceUrl || '');
+      const catMeta = NEWS_CATEGORY_META[cat] || NEWS_CATEGORY_META.season;
+      const srcLang = String(rawItem.sourceLang || 'en').toLowerCase();
+      const trCache = rawItem.translations?.[reqLang];
+      let locTitle = rawItem.title;
+      let locSummary = rawItem.summary;
+      let locFull = rawItem.fullContent || rawItem.summary;
+      let locHighlights = Array.isArray(rawItem.highlights) ? rawItem.highlights : [];
+      let locTag = rawItem.isAdmin && rawItem.tag ? rawItem.tag : getLocalizedCategoryTag(cat, reqLang, rawItem.tag);
+
+      if (reqLang && reqLang !== srcLang) {
+        if (trCache && trCache.title) {
+          locTitle = trCache.title;
+          locSummary = trCache.summary || locSummary;
+          locFull = trCache.fullContent || locSummary;
+          locHighlights = Array.isArray(trCache.highlights) && trCache.highlights.length > 0 ? trCache.highlights : locHighlights;
+        } else if (reqLang === 'en') {
+          locTitle = rawItem.titleEn || rawItem.title;
+          locSummary = rawItem.summaryEn || rawItem.summary;
+          locFull = rawItem.fullContentEn || rawItem.fullContent || locSummary;
+          locHighlights = rawItem.highlightsEn || rawItem.highlights || [];
+          locTag = rawItem.tagEn || getLocalizedCategoryTag(cat, 'en', rawItem.tag);
+        }
+        if (rawItem.isAdmin && reqLang !== srcLang) {
+          locTag = getLocalizedCategoryTag(cat, reqLang, rawItem.tagEn || rawItem.tag);
+        }
+      } else if (reqLang === 'en') {
+        locTag = rawItem.tagEn || getLocalizedCategoryTag(cat, 'en', rawItem.tag);
+      }
+
+      const { translations: _omitTrans, ...cleanOut } = rawItem;
+      return {
+        ...cleanOut,
+        category: cat,
+        pinned: Boolean(rawItem.pinned),
+        tag: locTag,
+        tagColor: rawItem.tagColor || catMeta.color,
+        title: locTitle,
+        summary: locSummary,
+        fullContent: locFull,
+        highlights: locHighlights,
+        imageUrl: rawItem.imageUrl || '',
+        sourceUrl: rawItem.sourceUrl || rawItem.articleUrl || '',
+      };
+    });
+
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    return res.end(JSON.stringify({ ok: true, items, liveCount: liveApiItems.length, updatedAt: new Date().toISOString() }));
+    return res.end(
+      JSON.stringify({
+        ok: true,
+        items,
+        liveCount: items.filter((n) => n.source === 'supercell_blog' || n.source === 'supercell_api').length,
+        lastSyncAt: lastOfficialNewsSyncAt ? new Date(lastOfficialNewsSyncAt).toISOString() : null,
+        updatedAt: new Date().toISOString(),
+      })
+    );
   }
 
   // 2) CANLI KÜRESEL TURNUVA, YENİ EVRİMLER & GÜNCELLEME VERİLERİ (/api/events — 2 saat TTL)
@@ -5736,6 +6332,21 @@ if (require.main === module) {
     if (typeof maintBootTimer.unref === 'function') maintBootTimer.unref();
     const maintIntervalTimer = setInterval(runServerMaintenance, 6 * 60 * 60 * 1000);
     if (typeof maintIntervalTimer.unref === 'function') maintIntervalTimer.unref();
+
+    const newsBootTimer = setTimeout(() => {
+      syncOfficialClashRoyaleNews({ force: false, prewarmLangs: ['tr'] }).catch((err) =>
+        logServerNonFatal('news-boot-sync', err)
+      );
+    }, 3000);
+    if (typeof newsBootTimer.unref === 'function') newsBootTimer.unref();
+
+    const newsSyncTimer = setInterval(() => {
+      syncOfficialClashRoyaleNews({ force: true, prewarmLangs: ['tr'] }).catch((err) =>
+        logServerNonFatal('news-interval-sync', err)
+      );
+    }, NEWS_SYNC_INTERVAL_MS);
+    if (typeof newsSyncTimer.unref === 'function') newsSyncTimer.unref();
+
     if (SUPERCELL_API_KEY) {
       const initialTimer = setTimeout(() => {
         getMetaDecksData(SUPERCELL_API_KEY, false).catch(() => {});
