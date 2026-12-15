@@ -4801,7 +4801,15 @@ const server = http.createServer(async (req, res) => {
         mergeGuestDeckRatings(parsed.guestVoterId, user.userId);
       }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true, token, user }));
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          token,
+          user,
+          recoveryWord: recoveryAnswer,
+          recoveryStatus: recoveryEncrypted ? 'READY' : 'SECRET_MISSING',
+        })
+      );
     } catch (e) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
@@ -4881,8 +4889,27 @@ const server = http.createServer(async (req, res) => {
       if (parsed.guestVoterId) {
         mergeGuestDeckRatings(parsed.guestVoterId, user.userId);
       }
+      const decryptedWord =
+        found.recoveryEncrypted && RECOVERY_KEY_SEED
+          ? decryptRecoveryWord(found.recoveryEncrypted, found.salt)
+          : null;
+      const recoveryStatus = !found.recoveryHash
+        ? 'NOT_SET'
+        : !RECOVERY_KEY_SEED
+        ? 'SECRET_MISSING'
+        : !found.recoveryEncrypted || !decryptedWord
+        ? 'LEGACY_HASH_ONLY'
+        : 'READY';
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true, token, user }));
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          token,
+          user,
+          recoveryWord: decryptedWord,
+          recoveryStatus,
+        })
+      );
     } catch (e) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
@@ -5077,6 +5104,8 @@ const server = http.createServer(async (req, res) => {
           ok: true,
           hasRecovery: true,
           hasEncryptedRecovery: Boolean(found.recoveryEncrypted),
+          recoveryWord: recoveryAnswer,
+          recoveryStatus: found.recoveryEncrypted ? 'READY' : 'SECRET_MISSING',
         })
       );
     } catch (e) {
@@ -5442,8 +5471,29 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'UNAUTHORIZED' }));
     }
+    const users = readStore('auth_users', USERS_FILE, []);
+    const found = users.find((u) => u.userId === user.userId) || null;
+    const decryptedWord =
+      found && found.recoveryEncrypted && RECOVERY_KEY_SEED
+        ? decryptRecoveryWord(found.recoveryEncrypted, found.salt)
+        : null;
+    const recoveryStatus = !found?.recoveryHash
+      ? 'NOT_SET'
+      : !RECOVERY_KEY_SEED
+      ? 'SECRET_MISSING'
+      : !found?.recoveryEncrypted || !decryptedWord
+      ? 'LEGACY_HASH_ONLY'
+      : 'READY';
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    return res.end(JSON.stringify({ ok: true, user, onlineUsers: getOnlineUsers() }));
+    return res.end(
+      JSON.stringify({
+        ok: true,
+        user,
+        recoveryWord: decryptedWord,
+        recoveryStatus,
+        onlineUsers: getOnlineUsers(),
+      })
+    );
   }
 
   if (url.pathname === '/api/auth/logout' && req.method === 'POST') {
