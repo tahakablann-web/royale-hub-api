@@ -533,7 +533,7 @@ function writeStore(storeKey, filePath, data) {
   });
 }
 
-const NEWS_SCHEMA_VERSION = 7;
+const NEWS_SCHEMA_VERSION = 8;
 const NEWS_VERSION_FILE = path.join(DATA_DIR, 'news-version.json');
 const CLASH_BLOG_URL = 'https://supercell.com/en/games/clashroyale/blog/';
 const NEWS_SYNC_INTERVAL_MS = 25 * 60 * 1000;
@@ -751,82 +751,203 @@ function extractRichTextNodes(node) {
   return inner;
 }
 
+function extractMentionedCardIds(rawText, priorityTitles = []) {
+  const found = [];
+  const seen = new Set();
+  const tryMatch = (candidate) => {
+    const clean = String(candidate || '')
+      .replace(/^(?:hero|evolved|evolution)\s+/i, '')
+      .replace(/\s+(?:evolution|hero)$/i, '')
+      .trim();
+    if (!clean) return;
+    const slug = normalizeCardSlugKey(clean);
+    const card = LOCAL_CARD_BY_SLUG.get(slug) || LOCAL_CARD_BY_SLUG.get(slug.replace(/_/g, ''));
+    if (card && card.id && !seen.has(Number(card.id))) {
+      seen.add(Number(card.id));
+      found.push(Number(card.id));
+    }
+  };
+
+  for (const t of Array.isArray(priorityTitles) ? priorityTitles : []) {
+    if (found.length >= 4) break;
+    tryMatch(t);
+  }
+  if (found.length < 4 && rawText) {
+    const hay = ` ${String(rawText).toLowerCase()} `;
+    for (const card of LOCAL_CARD_BY_ID.values()) {
+      if (found.length >= 4) break;
+      if (!card?.id || seen.has(Number(card.id))) continue;
+      const nm = String(card.nameEn || '').trim().toLowerCase();
+      if (nm.length < 4) continue;
+      if (hay.includes(` ${nm} `) || hay.includes(` ${nm}\n`) || hay.includes(`\n${nm} `)) {
+        seen.add(Number(card.id));
+        found.push(Number(card.id));
+      }
+    }
+  }
+  return found.slice(0, 4);
+}
+
+function isOfficialSignoffOrBoilerplate(text) {
+  const s = String(text || '').trim();
+  if (!s) return true;
+  if (/see you in the arena/i.test(s)) return true;
+  if (/the clash royale team/i.test(s)) return true;
+  if (/clash royale team/i.test(s) && s.length < 60) return true;
+  if (/arena'?da görüşürüz/i.test(s)) return true;
+  if (/clash royale takımı/i.test(s)) return true;
+  if (/^remember!\s*cards are scaled/i.test(s)) return true;
+  return false;
+}
+
+function isObjectiveStatLine(line) {
+  const s = String(line || '').trim();
+  if (!s) return false;
+  if (/[→←]/.test(s)) return true;
+  if (/:\s*[\d+-]/.test(s) && s.length <= 120) return true;
+  if (/\([+-]?\d+%?\)/.test(s) && s.length <= 120) return true;
+  return false;
+}
+
 function extractSupercellArticleContent(pageProps, listArticle = {}) {
   const sections = [];
   const highlights = [];
+  const priorityCardTitles = [];
   const blocks = Array.isArray(pageProps?.bodyCollection) ? pageProps.bodyCollection : [];
+
+  const rawTitle = String(pageProps?.title || listArticle?.title || '').trim();
+  const isBalanceLike =
+    blocks.some((b) => b?.__typename === 'FeatureBlock') ||
+    /(balance|nerf|buff|patch)/i.test(rawTitle);
+
+  let currentTone = 'neutral';
+  const buffedNames = [];
+  const nerfedNames = [];
+  const reworkedNames = [];
 
   for (const blk of blocks) {
     if (!blk || typeof blk !== 'object') continue;
     const bTitle = String(blk.title || '').trim();
     if (blk.__typename === 'FeatureBlock') {
       const fText = extractRichTextNodes(blk.featureText?.json).trim();
-      if (bTitle && fText) {
-        sections.push(`${bTitle}\n${fText}`);
-        const firstLine = fText.split(/\r?\n/)[0]?.trim() || '';
+      const rawLines = fText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const statLines = isBalanceLike ? rawLines.filter((l) => isObjectiveStatLine(l)) : rawLines;
+      const usedLines = statLines.length > 0 ? statLines : rawLines.slice(0, 2);
+      if (bTitle) {
+        priorityCardTitles.push(bTitle);
+        if (currentTone === 'buff' && !buffedNames.includes(bTitle)) buffedNames.push(bTitle);
+        else if (currentTone === 'nerf' && !nerfedNames.includes(bTitle)) nerfedNames.push(bTitle);
+        else if (currentTone === 'rework' && !reworkedNames.includes(bTitle)) reworkedNames.push(bTitle);
+      }
+      if (bTitle && usedLines.length > 0) {
+        sections.push(`${bTitle}\n${usedLines.join('\n')}`);
         if (highlights.length < 6) {
-          highlights.push(firstLine ? `• ${bTitle}: ${firstLine}` : `• ${bTitle}`);
+          highlights.push(`• ${bTitle}: ${usedLines[0]}`);
         }
       } else if (bTitle) {
         sections.push(bTitle);
         if (highlights.length < 6) highlights.push(`• ${bTitle}`);
-      } else if (fText) {
-        sections.push(fText);
+      } else if (usedLines.length > 0) {
+        sections.push(usedLines.join('\n'));
       }
     } else {
       const tText = extractRichTextNodes(blk.text?.json).trim();
-      const combined = [bTitle, tText].filter(Boolean).join('\n').trim();
-      if (combined) {
-        sections.push(combined);
+      const filteredParas = tText
+        .split(/\n{2,}/)
+        .map((p) => p.trim())
+        .filter((p) => p && !isOfficialSignoffOrBoilerplate(p));
+
+      for (const p of filteredParas) {
+        if (/^(nerfs?|zayıflatmalar)/i.test(p)) currentTone = 'nerf';
+        else if (/^(buffs?|güçlendirmeler)/i.test(p)) currentTone = 'buff';
+        else if (/^(reworks?|yenilemeler)/i.test(p)) currentTone = 'rework';
+      }
+
+      if (isBalanceLike) {
+        // Keep only section headers (NERFS, BUFFS, REWORKS, date header) and objective bullets; drop story flavor text
+        const objectiveOnly = filteredParas.filter(
+          (p) =>
+            p.length <= 58 ||
+            p.startsWith('• ') ||
+            /(⬇️|⬆️|🔃|NERFS|BUFFS|REWORKS|Balance Update)/i.test(p) ||
+            isObjectiveStatLine(p)
+        );
+        const combined = [bTitle, ...objectiveOnly].filter(Boolean).join('\n\n').trim();
+        if (combined) sections.push(combined);
+      } else {
+        const conciseParas = filteredParas.slice(0, 5);
+        const combined = [bTitle, ...conciseParas].filter(Boolean).join('\n\n').trim();
+        if (combined) {
+          sections.push(combined);
+          if (highlights.length < 4) {
+            const firstBullet = conciseParas.find((p) => p.startsWith('• ')) || conciseParas[0] || '';
+            if (firstBullet && firstBullet.length <= 140) {
+              highlights.push(firstBullet.startsWith('• ') ? firstBullet : `• ${firstBullet}`);
+            }
+          }
+        }
       }
     }
   }
 
+  let editorialLead = '';
+  if (isBalanceLike && (buffedNames.length > 0 || nerfedNames.length > 0 || reworkedNames.length > 0)) {
+    const parts = [];
+    if (buffedNames.length > 0) {
+      parts.push(`${buffedNames.slice(0, 3).join(', ')} receive buffs`);
+    }
+    if (nerfedNames.length > 0) {
+      parts.push(`${nerfedNames.slice(0, 3).join(', ')} are toned down`);
+    }
+    if (reworkedNames.length > 0) {
+      parts.push(`${reworkedNames.slice(0, 2).join(', ')} receive reworks`);
+    }
+    const focusCard = buffedNames[0] || nerfedNames[0] || priorityCardTitles[0] || 'key meta cards';
+    editorialLead = `Royale HUB Meta Analysis: In this patch, ${parts.join(' while ')}. Decks built around ${focusCard} are expected to shift in the live ladder meta.`;
+  } else {
+    const cleanLead = String(
+      pageProps?.openGraph?.description || listArticle?.descriptionForNewsArchive || ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+    editorialLead =
+      cleanLead && !isOfficialSignoffOrBoilerplate(cleanLead)
+        ? `Royale HUB Meta Bulletin: ${cleanLead}`
+        : `Royale HUB Meta Bulletin: ${rawTitle} — key gameplay changes and meta takeaways summarized below.`;
+  }
+
+  const bodyWithEditorial = [editorialLead, ...sections].filter(Boolean).join('\n\n');
   const fullContent = formatNewsStatSpacing(
-    sections
-      .join('\n\n')
+    bodyWithEditorial
       .replace(/\n{3,}/g, '\n\n')
       .trim()
       .slice(0, 6500)
   );
 
-  let summary = formatNewsStatSpacing(
-    htmlToCleanNewsText(
-      pageProps?.openGraph?.description || listArticle?.descriptionForNewsArchive || ''
-    )
-      .replace(/\s+/g, ' ')
-      .trim()
+  const summary = formatNewsStatSpacing(
+    editorialLead.length <= 260
+      ? editorialLead
+      : `${editorialLead.slice(0, 250).replace(/\s+\S*$/, '').trim()}...`
   );
-
-  if (summary.length < 70 && fullContent) {
-    const cleanBody = fullContent.replace(/\s+/g, ' ').trim();
-    if (cleanBody.length > summary.length) {
-      if (cleanBody.length <= 260) {
-        summary = cleanBody;
-      } else {
-        const cut = cleanBody.slice(0, 260);
-        const lastSpace = cut.lastIndexOf(' ');
-        summary = (lastSpace > 140 ? cut.slice(0, lastSpace) : cut).trim() + '...';
-      }
-    }
-  }
-  if (!summary) {
-    summary = String(pageProps?.title || listArticle?.title || 'Clash Royale official update').trim();
-  }
 
   const imageUrl =
     listArticle?.thumbnail?.imgUrl ||
     pageProps?.openGraph?.image ||
     pageProps?.hero ||
     '';
+  const mentionedCardIds = extractMentionedCardIds(
+    `${rawTitle}\n${fullContent}`,
+    priorityCardTitles
+  );
 
   return {
     fullContent: fullContent || summary,
     summary,
     highlights: highlights.slice(0, 6).map((h) => formatNewsStatSpacing(h)),
+    mentionedCardIds,
     imageUrl: typeof imageUrl === 'string' && /^https?:\/\//i.test(imageUrl) ? imageUrl : '',
     publishedAt: pageProps?.publishDate || listArticle?.publishDate || new Date().toISOString(),
-    title: String(pageProps?.title || listArticle?.title || '').trim(),
+    title: rawTitle,
   };
 }
 
@@ -942,6 +1063,10 @@ function polishNewsTranslation(text, targetLang) {
       .replace(new RegExp(`${letterBefore}Buz Sihirbazı${letterAfter}`, 'gi'), 'Buz Büyücüsü')
       .replace(new RegExp(`${letterBefore}İsabet Puanı${letterAfter}`, 'gi'), 'Can Puanı')
       .replace(new RegExp(`${letterBefore}Gözleme Tetikleyicisi${letterAfter}`, 'gi'), 'Pankek Tetikleyicisi')
+      .replace(new RegExp(`${letterBefore}güverteler${letterAfter}`, 'gi'), 'desteler')
+      .replace(new RegExp(`${letterBefore}güverte${letterAfter}`, 'gi'), 'deste')
+      .replace(new RegExp(`${letterBefore}yeniden çalışmalar${letterAfter}`, 'gi'), 'yenilemeler')
+      .replace(new RegExp(`${letterBefore}tonu azaltılırken${letterAfter}`, 'gi'), 'zayıflatılırken')
       .replace(/^NERFS(\s*⬇️)?$/gim, 'ZAYIFLATMALAR$1')
       .replace(/^BUFFS(\s*⬆️)?$/gim, 'GÜÇLENDİRMELER$1')
       .replace(/^REWORKS(\s*🔃)?$/gim, 'YENİLEMELER$1')
@@ -1241,6 +1366,8 @@ async function syncOfficialClashRoyaleNews({ force = false, prewarmLangs = ['tr'
               fullContentEn: fullContent,
               highlights: parsedDetail?.highlights || [],
               highlightsEn: parsedDetail?.highlights || [],
+              mentionedCardIds: parsedDetail?.mentionedCardIds || [],
+              coverTheme: cat,
               parserVersion: NEWS_SCHEMA_VERSION,
               imageUrl,
               sourceUrl,
@@ -6674,10 +6801,16 @@ const server = http.createServer(async (req, res) => {
         locTag = rawItem.tagEn || getLocalizedCategoryTag(cat, 'en', rawItem.tag);
       }
 
-      const { translations: _omitTrans, ...cleanOut } = rawItem;
+      const { translations: _omitTrans, imageUrl: _omitExternalImg, ...cleanOut } = rawItem;
+      const mentionedCardIds =
+        Array.isArray(rawItem.mentionedCardIds) && rawItem.mentionedCardIds.length > 0
+          ? rawItem.mentionedCardIds
+          : extractMentionedCardIds(`${rawItem.titleEn || rawItem.title || ''}\n${rawItem.fullContentEn || rawItem.fullContent || ''}`);
       return {
         ...cleanOut,
         category: cat,
+        coverTheme: rawItem.coverTheme || cat,
+        mentionedCardIds,
         pinned: Boolean(rawItem.pinned),
         tag: locTag,
         tagColor: rawItem.tagColor || catMeta.color,
@@ -6687,7 +6820,7 @@ const server = http.createServer(async (req, res) => {
         highlights: Array.isArray(locHighlights)
           ? locHighlights.map((hl) => formatNewsStatSpacing(polishNewsTranslation(hl, reqLang)))
           : [],
-        imageUrl: rawItem.imageUrl || '',
+        imageUrl: '',
         sourceUrl: rawItem.sourceUrl || rawItem.articleUrl || '',
       };
     });
