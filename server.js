@@ -7454,7 +7454,7 @@ const server = http.createServer(async (req, res) => {
         profile: profileRes.data,
         upcomingChests: [],
         recentBattles: Array.isArray(battlesRes.data)
-          ? battlesRes.data.slice(0, 10)
+          ? battlesRes.data.slice(0, 25)
           : [],
       };
 
