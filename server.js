@@ -85,76 +85,79 @@ const ADMIN_TAGS = (process.env.ADMIN_TAGS || '#2P29Q0UU2')
 const DEFAULT_NEWS_ITEMS = [
   {
     id: 'news-1',
-    tag: '🚀 GELECEK GÜNCELLEME',
-    tagEn: '🚀 UPCOMING UPDATE',
+    source: 'admin',
+    sourceLang: 'tr',
+    category: 'announcement',
+    pinned: false,
+    tag: '📢 UYGULAMA DUYURUSU',
+    tagEn: '📢 APP ANNOUNCEMENT',
     tagColor: '#FFB800',
-    publishedAt: '2026-11-22T14:30:00+03:00',
-    date: '22 Kasım 2026, Pazar • 14:30',
-    dateEn: 'Nov 22, 2026, Sunday • 14:30',
-    title: 'Yeni Evrimler ve Kule Birliği Dengelemesi Geliyor!',
-    titleEn: 'New Card Evolutions & Tower Troop Balances Incoming!',
+    publishedAt: '2026-12-10T14:30:00+03:00',
+    title: 'Royale HUB Meta Bülteni ve Akıllı Uyum Yenilikleri',
+    titleEn: 'Royale HUB Meta Bulletin & Smart Compatibility Upgrades',
     summary:
-      'Önümüzdeki sezon güncellemesiyle birlikte 2 yeni Kart Evrimi (Evolution) ve Efsaneler Yolu kupa sıfırlaması aktif olacak. Evrim parçalarınızı (Wild Shards) yeni sezon öncesi biriktirmeniz önerilir.',
+      'Royale HUB Editör Ekibi: Deste uyumluluk analizi, Meta Bülteni kategori görünümleri ve kart takip araçları mobil deneyim için güncellendi.',
     summaryEn:
-      'The upcoming seasonal update introduces 2 new Card Evolutions and a Path of Legends reset. Saving your Evolution Wild Shards before the new season drops is strongly recommended.',
-    highlights: [
-      '⚡ Yeni Evrim Slotları ve Şampiyon dengelemeleri test ediliyor.',
-      '🎁 Kraliyet Turnuvası 10+ galibiyet bonus ödüllerinde Efsanevi Kral Sandığı fırsatı.',
-      '🛡️ Düşük kullanılan bina kartlarına +%6 Can (HP) güçlendirmesi (Buff) bekleniyor.',
-    ],
-    highlightsEn: [
-      '⚡ New Evolution slots and Champion balance tweaks are currently in testing.',
-      '🎁 Global Tournament 10+ win bonus rewards feature Legendary King’s Chests.',
-      '🛡️ Underused defensive buildings are expected to receive a +6% HP buff.',
-    ],
+      'Royale HUB Editorial Team: Deck compatibility checks, categorized Meta Bulletin views, and card tracking tools have been upgraded for mobile.',
+    fullContent:
+      'Royale HUB Editör Ekibi: Uygulama içi meta deneyimini daha hızlı ve okunaklı hale getiren son iyileştirmeler yayında.\n\n• Denge & Güncelleme, Sezon & Etkinlik, Uygulama Duyurusu ve Bakım kategorileri birbirinden ayrıştırıldı.\n• Desteni Paylaş ve Meta Desteler ekranlarındaki uyum eksikleri tek tip sade rozetlerle eşleştirildi.\n• Profil ve kupa yolu analizlerinde gereksiz istatistikler sadeleştirildi.',
+    fullContentEn:
+      'Royale HUB Editorial Team: Latest improvements making in-app meta tracking cleaner and faster are now live.\n\n• Balance, Season, App Announcement, and Maintenance categories now feature dedicated visual layouts.\n• Compatibility gap chips were unified across Meta Decks and Deck Share.\n• Profile and Trophy Road analytics were streamlined for mobile clarity.',
+    highlights: [],
+    highlightsEn: [],
+    actionTab: 'meta',
+    versionBadge: 'v1.0.7',
+    parserVersion: 9,
   },
   {
     id: 'news-2',
-    tag: '⚖️ DENGELEME (BUFF / NERF)',
-    tagEn: '⚖️ BALANCE CHANGES',
+    source: 'supercell_blog',
+    sourceLang: 'tr',
+    category: 'balance',
+    pinned: false,
+    tag: '⚖️ DENGE & GÜNCELLEME',
+    tagEn: '⚖️ BALANCE & UPDATE',
     tagColor: '#38BDF8',
-    publishedAt: '2026-11-20T18:15:00+03:00',
-    date: '20 Kasım 2026, Cuma • 18:15',
-    dateEn: 'Nov 20, 2026, Friday • 18:15',
-    title: 'Meta Değişiyor: Güçlenen (Buff) ve Zayıflayan (Nerf) Kartlar',
-    titleEn: 'Meta Shift: Top Buffed & Nerfed Cards Right Now',
+    publishedAt: '2026-12-08T10:51:41.563Z',
+    title: 'Aralık Denge Değişiklikleri',
+    titleEn: 'December Balance Changes',
     summary:
-      'Son dengeleme paketi sonrasında Köprü Spam ve Evrimli P.E.K.K.A destelerinin kazanma oranı %61 üzerine çıkarken, ağır iksirli destelerde Yıldırım büyüsü öne geçti.',
+      'Royale HUB Meta Analizi: Bu yamada Balıkçı, Cellat ve P.E.K.K.A güçlendirilirken; Kahraman Buz Büyücüsü, Kahraman Valkür ve Savaş Koçu Evrimi zayıflatıldı.',
     summaryEn:
-      'Following recent balance adjustments, Bridge Spam and Evo P.E.K.K.A decks surged past a 61% win rate while Lightning dominates heavy Beatdown matchups.',
-    highlights: [
-      '📈 GÜÇLENENLER (BUFF): P.E.K.K.A Evrimi, Koçbaşı, Balıkçı, Bombacı Evrimi.',
-      '📉 ZAYIFLAYANLAR (NERF): Aşırı savunma binaları ve üçlü küçük büyü döngüleri.',
-      '💡 Tavsiye: 20. Arena ve üzerindeyseniz destenizde mutlaka 1 sıfırlama kartı (Çarpma / Elektro Büyücü) bulundurun.',
-    ],
-    highlightsEn: [
-      '📈 WINNERS (BUFFED): Evo P.E.K.K.A, Battle Ram, Fisherman, Evo Bomber.',
-      '📉 LOSERS (NERFED): Passive defensive buildings and triple small-spell cycles.',
-      '💡 Pro Tip: At Arena 20+, always include at least one reset card (Zap / Electro Wizard) in your deck.',
-    ],
+      'Royale HUB Meta Analysis: Fisherman, Executioner, and P.E.K.K.A receive buffs while Hero Ice Wizard, Hero Valkyrie, and Battle Ram Evolution are nerfed.',
+    fullContent:
+      'Royale HUB Meta Analizi: Ağır kontrol ve köprü baskısı kartları yeniden dengelenirken kupa yolu metasında Balıkçı ve P.E.K.K.A merkezli destelerin öne çıkması bekleniyor.\n\nZAYIFLATMALAR ⬇️\n\nKahraman Buz Büyücüsü\nKardan Adam Can Puanı: 266\u00A0→\u00A081\u00A0(-%69)\nKardan Adam Donma Süresi: 5\u00A0sn.\u00A0→\u00A04,5\u00A0sn.\u00A0(-%10)\n\nGÜÇLENDİRMELER ⬆️\n\nP.E.K.K.A\nHasar: 842\u00A0→\u00A0867\u00A0(+%3)\nCan Puanı: 3760\u00A0→\u00A03891\u00A0(+%3)\n\nBalıkçı\nVuruş Hızı: 1,3\u00A0sn.\u00A0→\u00A01,1\u00A0sn.\u00A0(-%15)\n\nYENİDEN DÜZENLEMELER 🔃\n\nDev İskelet\nGörüş Mesafesi: 5\u00A0→\u00A05,5\u00A0kare\u00A0(+%10)',
+    fullContentEn:
+      'Royale HUB Meta Analysis: Control and bridge pressure cards are rebalanced as Fisherman and P.E.K.K.A decks gain momentum in Trophy Road.\n\nNERFS ⬇️\n\nHero Ice Wizard\nSnowman Hitpoints: 266\u00A0→\u00A081\u00A0(-69%)\nSnowman Freeze Duration: 5s\u00A0→\u00A04.5s\u00A0(-10%)\n\nBUFFS ⬆️\n\nP.E.K.K.A\nDamage: 842\u00A0→\u00A0867\u00A0(+3%)\nHitpoints: 3760\u00A0→\u00A03891\u00A0(+3%)\n\nFisherman\nHit Speed: 1.3s\u00A0→\u00A01.1s\u00A0(-15%)\n\nREWORKS 🔃\n\nGiant Skeleton\nSight Range: 5\u00A0→\u00A05.5\u00A0tiles\u00A0(+10%)',
+    highlights: [],
+    highlightsEn: [],
+    mentionedCardIds: [26000061, 26000004, 26000023, 26000020],
+    parserVersion: 9,
   },
   {
     id: 'news-3',
-    tag: '🏆 ETKİNLİK & TURNUVA',
-    tagEn: '🏆 EVENTS & TOURNAMENTS',
+    source: 'supercell_blog',
+    sourceLang: 'tr',
+    category: 'season',
+    pinned: false,
+    tag: '🏆 SEZON & ETKİNLİK',
+    tagEn: '🏆 SEASON & EVENT',
     tagColor: '#D946EF',
-    publishedAt: '2026-11-18T11:00:00+03:00',
-    date: '18 Kasım 2026, Çarşamba • 11:00',
-    dateEn: 'Nov 18, 2026, Wednesday • 11:00',
-    title: 'Küresel Turnuva & İkili İksir Mücadelesi Başlıyor',
-    titleEn: 'Global Tournament & Double Elixir Challenge Live',
+    publishedAt: '2026-12-01T09:08:42.589Z',
+    title: 'Yeni Sezon: Kış Ruhu & Özel Mücadele Takvimi',
+    titleEn: 'New Season: Winter Spirit & Challenge Schedule',
     summary:
-      'Supercell resmi turnuva takvimine göre bu hafta sonu Küresel Turnuva (Global Tournament) ve Özel Evrim Mücadelesi etkinlik sekmesinde açılıyor.',
+      'Royale HUB Editör Ekibi: Yeni sezonla birlikte Barbar Kral, Okçu Kraliçe Evrimi ve ay boyunca sürecek özel mücadele takvimi duyuruldu.',
     summaryEn:
-      'According to the official tournament schedule, the Global Tournament and Special Evolution Challenge open this weekend in the Events tab.',
-    highlights: [
-      '👑 Küresel Turnuva hedefi: En az 10 galibiyet alarak 500 Taş değerindeki Bonus Ödül Kasasını açmak.',
-      '🔥 Ücretsiz Etkinlik Mağazası (Season Shop) üzerinden 1 adet Evrim Parçası ve 3 adet Kart Kitabı almayı unutmayın!',
-    ],
-    highlightsEn: [
-      '👑 Global Tournament goal: Hit 10+ wins to unlock maximum value on the 500-Gem Bonus Rewards.',
-      '🔥 Remember to claim your monthly Wild Evolution Shard and Magic Books from the Season Shop!',
-    ],
+      'Royale HUB Editorial Team: The new season introduces Barbarian King, Archer Queen Evolution, and rotating limited-time challenges.',
+    fullContent:
+      'Royale HUB Editör Ekibi: Yeni sezonda öne çıkan yeni kartlar, evrim ayrıntıları ve mücadele takvimi özetlenmiştir.\n\nYeni Kart\n\nBarbar Kral\nYetenek: Eldiven Yakalayışı\n\nYeni Evrim\n\nOkçu Kraliçe Evrimi\nDöngü: 1\n\nMücadele Takvimi\n\n• C.H.A.O.S Çekilişi: 7 – 21 Aralık\n• C.H.A.O.S Efsaneleri: 21 Aralık – 4 Ocak',
+    fullContentEn:
+      'Royale HUB Editorial Team: Key highlights, new card/evolution details, and event dates for the upcoming season.\n\nNew Card\n\nBarbarian King\nAbility: Gauntlet Grab\n\nNew Evolution\n\nArcher Queen Evolution\nCycles: 1\n\nChallenge Schedule\n\n• C.H.A.O.S Draft: December 7th – 21st\n• Legends of C.H.A.O.S: December 21st – January 4th',
+    highlights: [],
+    highlightsEn: [],
+    mentionedCardIds: [26000072, 26000010, 26000084],
+    parserVersion: 9,
   },
 ];
 
@@ -533,7 +536,7 @@ function writeStore(storeKey, filePath, data) {
   });
 }
 
-const NEWS_SCHEMA_VERSION = 8;
+const NEWS_SCHEMA_VERSION = 9;
 const NEWS_VERSION_FILE = path.join(DATA_DIR, 'news-version.json');
 const CLASH_BLOG_URL = 'https://supercell.com/en/games/clashroyale/blog/';
 const NEWS_SYNC_INTERVAL_MS = 25 * 60 * 1000;
@@ -793,11 +796,38 @@ function isOfficialSignoffOrBoilerplate(text) {
   if (!s) return true;
   if (/see you in the arena/i.test(s)) return true;
   if (/the clash royale team/i.test(s)) return true;
-  if (/clash royale team/i.test(s) && s.length < 60) return true;
+  if (/clash royale team/i.test(s) && s.length < 70) return true;
   if (/arena'?da görüşürüz/i.test(s)) return true;
   if (/clash royale takımı/i.test(s)) return true;
+  if (/keep rulin['’]? and merge on/i.test(s)) return true;
+  if (/yönetmeye devam et ve birleşmeye/i.test(s)) return true;
+  if (/^and this is just the beginning\./i.test(s)) return true;
+  if (/share your feedback on discord/i.test(s)) return true;
   if (/^remember!\s*cards are scaled/i.test(s)) return true;
   return false;
+}
+
+function rewriteEditorialVoiceSentence(rawText, rawTitle, category) {
+  let clean = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!clean || isOfficialSignoffOrBoilerplate(clean)) return '';
+  // Remove promotional 1st-person hype openings
+  clean = clean
+    .replace(/\bwe(?:['’]re|\s+are)\s+taking\b/gi, 'This season brings')
+    .replace(/\bwe\s+will\s+be\s+ending\b/gi, 'Support will end')
+    .replace(/\bwe\s+hope\s+to\s+bring\b/gi, 'This update introduces')
+    .replace(/\bwe\s+want\s+to\s+hear\b/gi, 'Players can share feedback on')
+    .replace(/\bwe\s+recommend\b/gi, 'Players are advised to')
+    .replace(/grab your pancakes[^.!?]*[.!?]?/gi, '')
+    .replace(/here[’']?s everything you need to know[^:]*:\s*/gi, '')
+    .trim();
+  if (!clean) return '';
+  if (category === 'maintenance') {
+    return `Royale HUB Technical Bulletin: ${clean}`;
+  }
+  if (category === 'announcement') {
+    return `Royale HUB Editorial Team: ${clean}`;
+  }
+  return `Royale HUB Meta Bulletin: ${clean}`;
 }
 
 function isObjectiveStatLine(line) {
@@ -807,6 +837,168 @@ function isObjectiveStatLine(line) {
   if (/:\s*[\d+-]/.test(s) && s.length <= 120) return true;
   if (/\([+-]?\d+%?\)/.test(s) && s.length <= 120) return true;
   return false;
+}
+
+function parsePercentageTokens(lines = []) {
+  const out = [];
+  const joined = (Array.isArray(lines) ? lines : []).join(' ');
+  const rx = /\(([+-](?:%\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?%)(?:\/[+-]?\d+(?:[.,]\d+)?%?)*)\)/g;
+  let m;
+  while ((m = rx.exec(joined)) !== null) {
+    if (m[1] && !out.includes(m[1])) out.push(m[1]);
+  }
+  return out.slice(0, 3);
+}
+
+function extractNewsStructuredMeta(fullText, category, highlights = [], title = '', meta = {}) {
+  const cat = normalizeNewsCategory(category, '', title, '');
+  const text = String(fullText || '');
+  const blocks = text.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
+
+  if (cat === 'balance') {
+    const nerfs = [];
+    const buffs = [];
+    const reworks = [];
+    let currentSection = 'buffs';
+
+    for (const blk of blocks) {
+      const lines = blk.split('\n').map((l) => l.trim()).filter(Boolean);
+      if (lines.length === 0) continue;
+      const first = lines[0];
+      if (/^(⬇️|nerfs?|zayıflatmalar)/i.test(first)) {
+        currentSection = 'nerfs';
+        if (lines.length === 1) continue;
+      } else if (/^(⬆️|buffs?|güçlendirmeler)/i.test(first)) {
+        currentSection = 'buffs';
+        if (lines.length === 1) continue;
+      } else if (/^(🔃|🔄|reworks?|yeniden düzenlemeler|yenilemeler|yeniden çalışmalar)/i.test(first)) {
+        currentSection = 'reworks';
+        if (lines.length === 1) continue;
+      }
+
+      if (lines.length >= 2 && first.length <= 48 && lines.slice(1).some((l) => /[:→←]/.test(l))) {
+        const entry = {
+          title: first,
+          stats: lines.slice(1).map((l) => formatNewsStatSpacing(l)),
+          pctBadges: parsePercentageTokens(lines.slice(1)),
+        };
+        if (currentSection === 'nerfs') nerfs.push(entry);
+        else if (currentSection === 'reworks') reworks.push(entry);
+        else buffs.push(entry);
+      }
+    }
+
+    const totalStructured = nerfs.length + buffs.length + reworks.length;
+    const focusWin = buffs[0]?.title || meta?.buffedNames?.[0] || '';
+    const focusNerf = nerfs[0]?.title || meta?.nerfedNames?.[0] || '';
+    const metaAdviceEn = focusWin && focusNerf
+      ? `Cards like ${focusWin} gain value after this update, while decks heavily reliant on ${focusNerf} may need adjustments.`
+      : 'Check top-performing decks on Trophy Road that pair smoothly with the latest card adjustments.';
+
+    return {
+      kind: 'balance',
+      counts: {
+        buffs: buffs.length,
+        nerfs: nerfs.length,
+        reworks: reworks.length,
+      },
+      buffs: buffs.slice(0, 14),
+      nerfs: nerfs.slice(0, 14),
+      reworks: reworks.slice(0, 10),
+      hasStructuredCards: totalStructured > 0,
+      metaAdvice: metaAdviceEn,
+    };
+  }
+
+  if (cat === 'season') {
+    const newCardLines = [];
+    const scheduleLines = [];
+    const themeLines = [];
+    let mode = 'theme';
+    for (const blk of blocks.slice(1)) {
+      const lines = blk.split('\n').map((l) => l.trim()).filter(Boolean);
+      const head = lines[0] || '';
+      if (/^(new card|new evolution|yeni kart|yeni evrim|new ruler)/i.test(head)) {
+        mode = 'card';
+        if (lines.length > 1) newCardLines.push(`${head}: ${lines.slice(1).join(' • ')}`);
+        continue;
+      }
+      if (/^(•|c\.h\.a\.o\.s|.*schedule|.*takvim|weekend|hafta sonu|duel|düello)/i.test(head) || /\b(december|january|aralık|ocak|utc|\d+\s*[–-]\s*\d+)\b/i.test(blk)) {
+        for (const ln of lines) {
+          const clean = ln.replace(/^•\s*/, '').trim();
+          if (clean && scheduleLines.length < 6 && !scheduleLines.includes(clean)) {
+            scheduleLines.push(clean);
+          }
+        }
+        continue;
+      }
+      if (mode === 'card' && lines.length >= 2 && lines.length <= 4 && head.length <= 42) {
+        newCardLines.push(`${head}: ${lines.slice(1).join(' • ')}`);
+      } else if (themeLines.length < 3 && blk.length <= 260) {
+        themeLines.push(lines.join(' '));
+      }
+    }
+    const hay = `${title} ${text}`.toLowerCase();
+    return {
+      kind: 'season',
+      badges: {
+        newSeason: /(season|sezon)/i.test(hay),
+        newEvoOrCard: /(new evolution|new card|yeni evrim|yeni kart|champion|şampiyon)/i.test(hay),
+        specialEvents: /(event|etkinlik|challenge|mücadele|tournament|turnuva|album|duel)/i.test(hay) || scheduleLines.length > 0,
+      },
+      themeText: themeLines[0] || (blocks[0] || ''),
+      newCardOrEvoLines: newCardLines.slice(0, 4),
+      scheduleLines: scheduleLines.slice(0, 5),
+    };
+  }
+
+  if (cat === 'maintenance') {
+    const hay = `${title} ${text}`.toLowerCase();
+    const isResolved = /(resolved|fixed|restored|completed|sorun giderildi|düzeltildi|tamamlandı)/i.test(hay);
+    const scopeLines = [];
+    const durationLines = [];
+    const noteLines = [];
+    for (const blk of blocks) {
+      for (const rawLn of blk.split('\n')) {
+        const ln = rawLn.replace(/^•\s*/, '').trim();
+        if (!ln) continue;
+        if (/(ios|android|server|sunucu|desteğin sonu|support|cihaz)/i.test(ln) && scopeLines.length < 3) {
+          scopeLines.push(ln);
+        }
+        if (/\b(\d+\s*(dk|min|saat|hour|sa)|december|january|aralık|ocak|\d{1,2}:\d{2})\b/i.test(ln) && durationLines.length < 2) {
+          durationLines.push(ln);
+        }
+        if (/(recommend|öner|güncelleme|update|continue playing|oynamaya devam)/i.test(ln) && noteLines.length < 2) {
+          noteLines.push(ln);
+        }
+      }
+    }
+    return {
+      kind: 'maintenance',
+      isResolved,
+      scope: scopeLines.join(' • '),
+      duration: durationLines[0] || '',
+      playerNote: noteLines[0] || '',
+    };
+  }
+
+  // announcement
+  const bullets = [];
+  for (const blk of blocks) {
+    for (const rawLn of blk.split('\n')) {
+      const clean = rawLn.trim();
+      if (clean.startsWith('• ')) {
+        bullets.push(clean.replace(/^•\s*/, '').trim());
+      }
+    }
+  }
+  const verMatch = `${title} ${text}`.match(/\bv?\d+\.\d+\.\d+\b/i);
+  return {
+    kind: 'announcement',
+    versionBadge: meta?.versionBadge || (verMatch ? verMatch[0] : 'v1.0.7'),
+    actionTab: meta?.actionTab || 'meta',
+    bullets: bullets.slice(0, 6),
+  };
 }
 
 function extractSupercellArticleContent(pageProps, listArticle = {}) {
@@ -860,11 +1052,10 @@ function extractSupercellArticleContent(pageProps, listArticle = {}) {
       for (const p of filteredParas) {
         if (/^(nerfs?|zayıflatmalar)/i.test(p)) currentTone = 'nerf';
         else if (/^(buffs?|güçlendirmeler)/i.test(p)) currentTone = 'buff';
-        else if (/^(reworks?|yenilemeler)/i.test(p)) currentTone = 'rework';
+        else if (/^(reworks?|yenilemeler|yeniden düzenlemeler)/i.test(p)) currentTone = 'rework';
       }
 
       if (isBalanceLike) {
-        // Keep only section headers (NERFS, BUFFS, REWORKS, date header) and objective bullets; drop story flavor text
         const objectiveOnly = filteredParas.filter(
           (p) =>
             p.length <= 58 ||
@@ -890,30 +1081,33 @@ function extractSupercellArticleContent(pageProps, listArticle = {}) {
     }
   }
 
+  const detectedCat = normalizeNewsCategory('', listArticle?.category || '', rawTitle, listArticle?.linkUrl || '');
   let editorialLead = '';
   if (isBalanceLike && (buffedNames.length > 0 || nerfedNames.length > 0 || reworkedNames.length > 0)) {
     const parts = [];
     if (buffedNames.length > 0) {
-      parts.push(`${buffedNames.slice(0, 3).join(', ')} receive buffs`);
+      parts.push(`${buffedNames.slice(0, 3).join(', ')} are buffed`);
     }
     if (nerfedNames.length > 0) {
-      parts.push(`${nerfedNames.slice(0, 3).join(', ')} are toned down`);
+      parts.push(`${nerfedNames.slice(0, 3).join(', ')} are nerfed`);
     }
     if (reworkedNames.length > 0) {
       parts.push(`${reworkedNames.slice(0, 2).join(', ')} receive reworks`);
     }
     const focusCard = buffedNames[0] || nerfedNames[0] || priorityCardTitles[0] || 'key meta cards';
-    editorialLead = `Royale HUB Meta Analysis: In this patch, ${parts.join(' while ')}. Decks built around ${focusCard} are expected to shift in the live ladder meta.`;
+    editorialLead = `Royale HUB Meta Analysis: In this patch, ${parts.join(' while ')}. Decks built around ${focusCard} are expected to gain prominence in Trophy Road meta.`;
   } else {
     const cleanLead = String(
       pageProps?.openGraph?.description || listArticle?.descriptionForNewsArchive || ''
     )
       .replace(/\s+/g, ' ')
       .trim();
+    const rewrittenLead = rewriteEditorialVoiceSentence(cleanLead, rawTitle, detectedCat);
     editorialLead =
-      cleanLead && !isOfficialSignoffOrBoilerplate(cleanLead)
-        ? `Royale HUB Meta Bulletin: ${cleanLead}`
-        : `Royale HUB Meta Bulletin: ${rawTitle} — key gameplay changes and meta takeaways summarized below.`;
+      rewrittenLead ||
+      (detectedCat === 'maintenance'
+        ? `Royale HUB Technical Bulletin: ${rawTitle} — server status, supported systems, and player steps are summarized below.`
+        : `Royale HUB Editorial Team: ${rawTitle} — key seasonal highlights, new content, and schedule details summarized below.`);
   }
 
   const bodyWithEditorial = [editorialLead, ...sections].filter(Boolean).join('\n\n');
@@ -945,6 +1139,9 @@ function extractSupercellArticleContent(pageProps, listArticle = {}) {
     summary,
     highlights: highlights.slice(0, 6).map((h) => formatNewsStatSpacing(h)),
     mentionedCardIds,
+    buffedNames,
+    nerfedNames,
+    reworkedNames,
     imageUrl: typeof imageUrl === 'string' && /^https?:\/\//i.test(imageUrl) ? imageUrl : '',
     publishedAt: pageProps?.publishDate || listArticle?.publishDate || new Date().toISOString(),
     title: rawTitle,
@@ -1053,23 +1250,58 @@ async function translateChunkClients5(chunk, sl, tl) {
 function polishNewsTranslation(text, targetLang) {
   let s = String(text || '').trim();
   if (!s) return s;
+  // Strip any leftover official signoffs across languages
+  s = s
+    .replace(/\n*\s*(?:See you in the Arena,?\s*(?:The Clash Royale Team)?|Arena['’]?da görüşürüz,?\s*(?:Clash Royale Takımı)?|Keep rulin['’]? and merge on!?,?|Yönetmeye devam et ve birleşmeye devam et!?,?|Birleştirme Taktikleri:\s*)/gi, '')
+    .trim();
+
   const tl = String(targetLang || '').trim().toLowerCase();
   if (tl === 'tr') {
-    const letterBefore = '(?<![A-Za-zÇĞİÖŞÜçğıöşü])';
-    const letterAfter = '(?![A-Za-zÇĞİÖŞÜçğıöşü])';
+    const lb = '(?<![A-Za-zÇĞİÖŞÜçğıöşü])';
+    const la = '(?![A-Za-zÇĞİÖŞÜçğıöşü])';
     s = s
-      .replace(new RegExp(`${letterBefore}Bakiye Değişiklikleri${letterAfter}`, 'gi'), 'Denge Değişiklikleri')
-      .replace(new RegExp(`${letterBefore}Bakiye Güncellemesi${letterAfter}`, 'gi'), 'Denge Güncellemesi')
-      .replace(new RegExp(`${letterBefore}Buz Sihirbazı${letterAfter}`, 'gi'), 'Buz Büyücüsü')
-      .replace(new RegExp(`${letterBefore}İsabet Puanı${letterAfter}`, 'gi'), 'Can Puanı')
-      .replace(new RegExp(`${letterBefore}Gözleme Tetikleyicisi${letterAfter}`, 'gi'), 'Pankek Tetikleyicisi')
-      .replace(new RegExp(`${letterBefore}güverteler${letterAfter}`, 'gi'), 'desteler')
-      .replace(new RegExp(`${letterBefore}güverte${letterAfter}`, 'gi'), 'deste')
-      .replace(new RegExp(`${letterBefore}yeniden çalışmalar${letterAfter}`, 'gi'), 'yenilemeler')
-      .replace(new RegExp(`${letterBefore}tonu azaltılırken${letterAfter}`, 'gi'), 'zayıflatılırken')
-      .replace(/^NERFS(\s*⬇️)?$/gim, 'ZAYIFLATMALAR$1')
-      .replace(/^BUFFS(\s*⬆️)?$/gim, 'GÜÇLENDİRMELER$1')
-      .replace(/^REWORKS(\s*🔃)?$/gim, 'YENİLEMELER$1')
+      // Mandatory Royale HUB Clash Royale TR Terminology Glossary
+      .replace(/^\s*(?:geçersiz|Void)\s*$/gim, 'Hiçlik')
+      .replace(new RegExp(`${lb}(?:geçersiz|Void)${la}`, 'gi'), 'Hiçlik')
+      .replace(new RegExp(`${lb}Evolution(?:'ın|in|ı)?${la}`, 'gi'), 'Evrimi')
+      .replace(/([A-Za-zÇĞİÖŞÜçğıöşü\.]+)\s+Gelişimi(?![A-Za-zÇĞİÖŞÜçğıöşü])/g, '$1 Evrimi')
+      .replace(/([A-Za-zÇĞİÖŞÜçğıöşü\.]+)\s+Evolution(?:'ın|in)?(?![A-Za-zÇĞİÖŞÜçğıöşü])/gi, '$1 Evrimi')
+      .replace(new RegExp(`${lb}Evrimi'ın${la}`, 'gi'), 'Evriminin')
+      .replace(new RegExp(`${lb}(?:merdiven metasında|ladder meta'?da|merdiven metası|ladder meta)${la}`, 'gi'), (m) =>
+        /da$/i.test(m) ? 'kupa yolu metasında' : 'kupa yolu metası'
+      )
+      .replace(/^\s*REWORKS(?=\s|$)/gim, 'YENİDEN DÜZENLEMELER')
+      .replace(/^\s*YENİDEN\s+ÇALIŞMALAR(?=\s|$)/gim, 'YENİDEN DÜZENLEMELER')
+      .replace(/^Yeniden Çalışılan\s+/gim, 'Yeniden Düzenlenen ')
+      .replace(new RegExp(`${lb}yeniden çalışmalar${la}`, 'gi'), 'yeniden düzenlemeler')
+      .replace(new RegExp(`${lb}yeniden çalışma${la}`, 'gi'), 'yeniden düzenleme')
+      .replace(new RegExp(`${lb}Clan Wars${la}`, 'gi'), 'Klan Savaşları')
+      .replace(new RegExp(`${lb}Challenges${la}`, 'gi'), 'Mücadeleler')
+      .replace(new RegExp(`${lb}Challenge${la}`, 'gi'), 'Mücadele')
+      // Clean MT card / stat wording
+      .replace(new RegExp(`${lb}Bakiye Değişiklikleri${la}`, 'gi'), 'Denge Değişiklikleri')
+      .replace(new RegExp(`${lb}Bakiye Güncellemesi${la}`, 'gi'), 'Denge Güncellemesi')
+      .replace(new RegExp(`${lb}Buz Sihirbazı${la}`, 'gi'), 'Buz Büyücüsü')
+      .replace(new RegExp(`${lb}Elektro Sihirbazı${la}`, 'gi'), 'Elektro Büyücü')
+      .replace(new RegExp(`${lb}Koç Sürücüsü${la}`, 'gi'), 'Koç Binicisi')
+      .replace(new RegExp(`${lb}Bebek Ejderha${la}`, 'gi'), 'Yavru Ejderha')
+      .replace(new RegExp(`${lb}Goblin Tatbikatı${la}`, 'gi'), 'Köstebek')
+      .replace(new RegExp(`${lb}Cin Makinesi${la}`, 'gi'), 'Goblin Makinesi')
+      .replace(new RegExp(`${lb}Kraliyet Şefi${la}`, 'gi'), 'Kraliyet Aşçısı')
+      .replace(new RegExp(`${lb}Dart Cini${la}`, 'gi'), 'Dart Goblini')
+      .replace(new RegExp(`${lb}Ruhu İyileştir${la}`, 'gi'), 'İyileştirici Ruh')
+      .replace(new RegExp(`${lb}Savaş Şifacısı${la}`, 'gi'), 'Şifacı')
+      .replace(new RegExp(`${lb}Kahraman Valkyrie${la}`, 'gi'), 'Kahraman Valkür')
+      .replace(new RegExp(`${lb}Valkyrie${la}`, 'gi'), 'Valkür')
+      .replace(new RegExp(`${lb}İsabet Puanı${la}`, 'gi'), 'Can Puanı')
+      .replace(new RegExp(`${lb}isabet puanı${la}`, 'gi'), 'can puanı')
+      .replace(new RegExp(`${lb}Gözleme Tetikleyicisi${la}`, 'gi'), 'Pankek Tetikleyicisi')
+      .replace(new RegExp(`${lb}güverteler${la}`, 'gi'), 'desteler')
+      .replace(new RegExp(`${lb}güverte${la}`, 'gi'), 'deste')
+      .replace(new RegExp(`${lb}tonu azaltılırken${la}`, 'gi'), 'zayıflatılırken')
+      .replace(/^\s*NERFS(?=\s|$)/gim, 'ZAYIFLATMALAR')
+      .replace(/^\s*BUFFS(?=\s|$)/gim, 'GÜÇLENDİRMELER')
+      .replace(/^\s*YENİLEMELER(?=\s|$)/gim, 'YENİDEN DÜZENLEMELER')
       .replace(/^GÜÇLENDİRMELER\b/gim, 'GÜÇLENDİRMELER');
   }
   return formatNewsStatSpacing(s);
@@ -1406,7 +1638,7 @@ async function syncOfficialClashRoyaleNews({ force = false, prewarmLangs = ['tr'
         }
         for (const oldItem of Array.isArray(existingArchive) ? existingArchive : []) {
           if (!oldItem || !oldItem.id) continue;
-          if (/^news-[123]$/.test(String(oldItem.id))) continue; // Replace stale static Nov seeds with live articles
+          if (/^news-[23]$/.test(String(oldItem.id))) continue; // Replace stale static balance/season seeds with live articles
           if (!mergedMap.has(oldItem.id)) {
             mergedMap.set(oldItem.id, oldItem);
           }
@@ -1454,7 +1686,7 @@ async function ensureMetaPoolSchemaVersion() {
     const pinnedById = new Map();
     const mergedNewsMap = new Map();
     for (const item of Array.isArray(existingNews) ? existingNews : []) {
-      if (!item || !item.id || String(item.id).startsWith('official-') || /^news-[123]$/.test(String(item.id))) continue;
+      if (!item || !item.id || String(item.id).startsWith('official-') || /^news-[23]$/.test(String(item.id))) continue;
       if (item.pinned) pinnedById.set(String(item.id), true);
       // Discard older sc-blog-* cached text/translations so clean parser & seed take over
       if (String(item.id).startsWith('sc-blog-') && Number(item.parserVersion || 0) < NEWS_SCHEMA_VERSION) {
@@ -3089,6 +3321,17 @@ function harvestBattlesIntoMetaPool(battles = [], explicitIndexes = null) {
   return { harvestedCount, poolSize: nextList.length };
 }
 
+function buildDeckVariantKey(cards = []) {
+  return (Array.isArray(cards) ? cards : [])
+    .map((c) => {
+      const cid = Number(c?.id || c?.gameId || 0);
+      const tag = c?.evo ? 'e' : c?.hero ? 'h' : '';
+      return `${cid}${tag}`;
+    })
+    .sort()
+    .join('-');
+}
+
 function poolEntryToApiDeck(entry, totalUsesInPool, indexes) {
   let rawInputCards = [];
   if (Array.isArray(entry.cardIds) && entry.cardIds.length === 8) {
@@ -3126,8 +3369,9 @@ function poolEntryToApiDeck(entry, totalUsesInPool, indexes) {
     rawArena < 3 && (maxUnlock >= 3 || hasSpecial)
       ? Math.max(24, maxUnlock)
       : Math.max(rawArena, maxUnlock);
+  const variantKey = buildDeckVariantKey(cards);
   return {
-    id: `rh-live-${String(entry.sig || '').replace(/:/g, '-').slice(0, 64)}`,
+    id: `rh-live-${variantKey || String(entry.sig || '').replace(/:/g, '-')}`,
     sig: entry.sig,
     arenaNum: fixedArenaNum,
     avgTrophies: entry.avgTrophies || 9000,
@@ -3347,9 +3591,10 @@ function buildPersonalized100MetaDecks(sortedDecks, playerIndex, indexes, filter
     const avgElixir = (
       builtCards.reduce((s, c) => s + (c.elixir || 3), 0) / Math.max(1, builtCards.length)
     ).toFixed(1);
+    const variantKey = buildDeckVariantKey(builtCards);
 
     results.push({
-      id: `rh-best100-${builtCards.map((c) => c.id).sort((a, b) => a - b).join('-').slice(0, 48)}`,
+      id: `rh-best100-${variantKey}`,
       sig: builtCards.map((c) => c.id).sort((a, b) => a - b).join(':'),
       arenaNum: baseDeck.arenaNum || 24,
       avgTrophies: baseDeck.avgTrophies || 9000,
@@ -3788,6 +4033,12 @@ const server = http.createServer(async (req, res) => {
 
   const url = new URL(req.url, `http://localhost:${PORT}`);
   const customKey = SUPERCELL_API_KEY;
+
+  // ADMOB APP-ADS.TXT DOĞRULAMA DOSYASI (/app-ads.txt)
+  if (url.pathname === '/app-ads.txt' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('google.com, pub-6421723376459308, DIRECT, f08c47fec0942fa0\n');
+  }
 
   // GİZLİLİK POLİTİKASI SAYFASI (/privacy)
   if (url.pathname === '/privacy' || url.pathname === '/privacy-policy') {
@@ -6394,10 +6645,20 @@ const server = http.createServer(async (req, res) => {
           filterCardIds
         );
         if (adapted.length > 0) {
-          const adaptedSigs = new Set(adapted.map((d) => d.sig).filter(Boolean));
-          finalDecks = [...adapted, ...filteredDecks.filter((d) => !adaptedSigs.has(d.sig))];
+          const adaptedVariantKeys = new Set(adapted.map((d) => buildDeckVariantKey(d.cards)));
+          finalDecks = [
+            ...adapted,
+            ...filteredDecks.filter((d) => !adaptedVariantKeys.has(buildDeckVariantKey(d.cards))),
+          ];
         }
       }
+      const seenMetaIds = new Set();
+      finalDecks = finalDecks.filter((d) => {
+        const idKey = String(d?.id || '');
+        if (!idKey || seenMetaIds.has(idKey)) return false;
+        seenMetaIds.add(idKey);
+        return true;
+      });
       const totalPages = Math.max(1, Math.ceil(finalDecks.length / pageSize));
       const safePage = Math.min(pageNum, totalPages);
       const start = (safePage - 1) * pageSize;
@@ -6569,14 +6830,16 @@ const server = http.createServer(async (req, res) => {
           cards: enforceArenaDeckSlotsServer(d.cards, arenaNum),
         }));
       const curatedArena = buildFallbackArenaDecks(arenaNum);
-      const seen = new Set(exactLive.map((d) => d.cards.map((c) => c.id).sort((a, b) => a - b).join(':')));
-      const combined = [...exactLive];
-      curatedArena.forEach((d) => {
-        const sig = d.cards.map((c) => c.id).sort((a, b) => a - b).join(':');
-        if (!seen.has(sig)) {
-          seen.add(sig);
-          combined.push({ ...d, arenaNum });
-        }
+      const seenArenaKeys = new Set();
+      const combined = [];
+      [...exactLive, ...curatedArena.map((d) => ({ ...d, arenaNum }))].forEach((d) => {
+        const variantKey = buildDeckVariantKey(d.cards);
+        const idKey = String(d?.id || '');
+        if (variantKey && seenArenaKeys.has(`v:${variantKey}`)) return;
+        if (idKey && seenArenaKeys.has(`i:${idKey}`)) return;
+        if (variantKey) seenArenaKeys.add(`v:${variantKey}`);
+        if (idKey) seenArenaKeys.add(`i:${idKey}`);
+        combined.push(d);
       });
       const sortedCombined = sortMetaDecksList(combined, sortParam);
       const totalPages = Math.max(1, Math.ceil(sortedCombined.length / pageSize));
@@ -6806,6 +7069,29 @@ const server = http.createServer(async (req, res) => {
         Array.isArray(rawItem.mentionedCardIds) && rawItem.mentionedCardIds.length > 0
           ? rawItem.mentionedCardIds
           : extractMentionedCardIds(`${rawItem.titleEn || rawItem.title || ''}\n${rawItem.fullContentEn || rawItem.fullContent || ''}`);
+      const polishedTitle = polishNewsTranslation(locTitle, reqLang);
+      const polishedSummary = formatNewsStatSpacing(polishNewsTranslation(locSummary, reqLang));
+      const polishedFull = formatNewsStatSpacing(polishNewsTranslation(locFull, reqLang));
+      const editorialMeta = extractNewsStructuredMeta(
+        polishedFull,
+        cat,
+        locHighlights,
+        polishedTitle,
+        {
+          versionBadge: rawItem.versionBadge,
+          actionTab: rawItem.actionTab,
+        }
+      );
+      if (editorialMeta?.kind === 'balance' && editorialMeta.metaAdvice && reqLang && reqLang !== 'en') {
+        if (reqLang === 'tr') {
+          const bTop = editorialMeta.buffs?.[0]?.title || '';
+          const nTop = editorialMeta.nerfs?.[0]?.title || '';
+          editorialMeta.metaAdvice =
+            bTop && nTop
+              ? `Bu yamada ${bTop} gibi güçlenen kartlar kupa yolu metasında değer kazanırken, ${nTop} odaklı destelerde denge değişimi bekleniyor.`
+              : 'Güncel dengeleme sonrası kupa yolunda öne çıkan desteleri inceleyerek avantaj yakalayabilirsiniz.';
+        }
+      }
       return {
         ...cleanOut,
         category: cat,
@@ -6814,12 +7100,13 @@ const server = http.createServer(async (req, res) => {
         pinned: Boolean(rawItem.pinned),
         tag: locTag,
         tagColor: rawItem.tagColor || catMeta.color,
-        title: polishNewsTranslation(locTitle, reqLang),
-        summary: formatNewsStatSpacing(polishNewsTranslation(locSummary, reqLang)),
-        fullContent: formatNewsStatSpacing(polishNewsTranslation(locFull, reqLang)),
+        title: polishedTitle,
+        summary: polishedSummary,
+        fullContent: polishedFull,
         highlights: Array.isArray(locHighlights)
           ? locHighlights.map((hl) => formatNewsStatSpacing(polishNewsTranslation(hl, reqLang)))
           : [],
+        editorialMeta,
         imageUrl: '',
         sourceUrl: rawItem.sourceUrl || rawItem.articleUrl || '',
       };
