@@ -2607,6 +2607,18 @@ async function deleteUserAccountAndData(userId) {
     writeStore('admin_reports', ADMIN_REPORTS_FILE, cleanedReports);
   }
 
+  const billingPurchases = { ...readStore('billing_purchases', BILLING_PURCHASES_FILE, {}) };
+  let billingChanged = false;
+  Object.keys(billingPurchases).forEach((tHash) => {
+    if (billingPurchases[tHash]?.userId === userId) {
+      delete billingPurchases[tHash];
+      billingChanged = true;
+    }
+  });
+  if (billingChanged) {
+    writeStore('billing_purchases', BILLING_PURCHASES_FILE, billingPurchases);
+  }
+
   await Promise.all([
     enqueueStoreWrite('auth_users', async () => {}),
     enqueueStoreWrite('auth_sessions', async () => {}),
@@ -2616,6 +2628,7 @@ async function deleteUserAccountAndData(userId) {
     enqueueStoreWrite('deck_ratings', async () => {}),
     enqueueStoreWrite('support_tickets', async () => {}),
     enqueueStoreWrite('admin_reports', async () => {}),
+    enqueueStoreWrite('billing_purchases', async () => {}),
   ]);
 }
 
@@ -4916,12 +4929,29 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  function invalidateUserSessions(targetUserId, exceptToken = '') {
+    const sessions = readStore('auth_sessions', SESSIONS_FILE, {});
+    const cleanedSessions = {};
+    let invalidated = 0;
+    for (const [tok, sess] of Object.entries(sessions || {})) {
+      if (sess && sess.userId === targetUserId && tok !== exceptToken) {
+        invalidated += 1;
+      } else {
+        cleanedSessions[tok] = sess;
+      }
+    }
+    if (invalidated > 0) {
+      writeStore('auth_sessions', SESSIONS_FILE, cleanedSessions);
+    }
+  }
+
   async function verifyAndResetPasswordWithRecovery({
     users,
     idx,
     recoveryAnswer,
     newPassword,
     invalidateAllSessions = false,
+    exceptToken = '',
   }) {
     if (newPassword.length < 6) {
       return { status: 400, error: 'PASSWORD_TOO_SHORT' };
@@ -4930,9 +4960,15 @@ const server = http.createServer(async (req, res) => {
       return { status: 404, error: 'ACCOUNT_NOT_FOUND' };
     }
     const found = users[idx];
+    const lockState = checkPasswordLock(found);
+    if (lockState.locked) {
+      return { status: 429, error: 'ACCOUNT_LOCKED_TEMP', retryAfterSec: lockState.retryAfterSec };
+    }
     if (!found.recoveryHash || !(await verifyPinAsync(recoveryAnswer, found.salt, found.recoveryHash))) {
+      recordFailedPasswordAttempt(users, idx);
       return { status: 401, error: 'WRONG_RECOVERY' };
     }
+    clearPasswordAttempts(users, idx);
     found.passwordHash = await hashPinAsync(newPassword, found.salt);
     if (!found.recoveryEncrypted) {
       const backfilled = encryptRecoveryWord(recoveryAnswer, found.salt);
@@ -4941,19 +4977,7 @@ const server = http.createServer(async (req, res) => {
     users[idx] = found;
     await writeStore('auth_users', USERS_FILE, users);
     if (invalidateAllSessions) {
-      const sessions = readStore('auth_sessions', SESSIONS_FILE, {});
-      const cleanedSessions = {};
-      let invalidated = 0;
-      for (const [tok, sess] of Object.entries(sessions || {})) {
-        if (sess && sess.userId === found.userId) {
-          invalidated += 1;
-        } else {
-          cleanedSessions[tok] = sess;
-        }
-      }
-      if (invalidated > 0) {
-        writeStore('auth_sessions', SESSIONS_FILE, cleanedSessions);
-      }
+      invalidateUserSessions(found.userId, exceptToken);
     }
     return { status: 200, ok: true };
   }
@@ -5016,29 +5040,46 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'ACCOUNT_NOT_FOUND' }));
       }
+      const currentTok = getBearerToken(req);
       if (recoveryAnswer) {
         const result = await verifyAndResetPasswordWithRecovery({
           users,
           idx,
           recoveryAnswer,
           newPassword,
-          invalidateAllSessions: false,
+          invalidateAllSessions: true,
+          exceptToken: currentTok,
         });
         if (!result.ok) {
           res.writeHead(result.status, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify({ error: result.error }));
+          return res.end(
+            JSON.stringify({
+              error: result.error,
+              ...(result.retryAfterSec ? { retryAfterSec: result.retryAfterSec } : {}),
+            })
+          );
         }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ ok: true }));
       }
       const found = users[idx];
+      const lockState = checkPasswordLock(found);
+      if (lockState.locked) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(
+          JSON.stringify({ error: 'ACCOUNT_LOCKED_TEMP', retryAfterSec: lockState.retryAfterSec })
+        );
+      }
       if (!found.passwordHash || !(await verifyPinAsync(currentPassword, found.salt, found.passwordHash))) {
+        recordFailedPasswordAttempt(users, idx);
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'WRONG_CREDENTIALS' }));
       }
+      clearPasswordAttempts(users, idx);
       found.passwordHash = await hashPinAsync(newPassword, found.salt);
       users[idx] = found;
-      writeStore('auth_users', USERS_FILE, users);
+      await writeStore('auth_users', USERS_FILE, users);
+      invalidateUserSessions(found.userId, currentTok);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ ok: true }));
     } catch (e) {
@@ -5072,10 +5113,19 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: 'ACCOUNT_NOT_FOUND' }));
       }
       const found = users[idx];
+      const lockState = checkPasswordLock(found);
+      if (lockState.locked) {
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(
+          JSON.stringify({ error: 'ACCOUNT_LOCKED_TEMP', retryAfterSec: lockState.retryAfterSec })
+        );
+      }
       if (!found.passwordHash || !(await verifyPinAsync(currentPassword, found.salt, found.passwordHash))) {
+        recordFailedPasswordAttempt(users, idx);
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'WRONG_CREDENTIALS' }));
       }
+      clearPasswordAttempts(users, idx);
       found.recoveryHash = await hashPinAsync(recoveryAnswer, found.salt);
       const recoveryEncrypted = encryptRecoveryWord(recoveryAnswer, found.salt);
       if (recoveryEncrypted) {
