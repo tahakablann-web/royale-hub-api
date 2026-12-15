@@ -3505,6 +3505,211 @@ const server = http.createServer(async (req, res) => {
     return res.end('Royale HUB: Decks & Stats Privacy Policy');
   }
 
+  // AKILLI HABER PAYLAŞIM & UYGULAMA İNDİRME KARŞILAMA SAYFASI (/share/news/:id)
+  if (req.method === 'GET' && url.pathname.startsWith('/share/news/')) {
+    const rawId = url.pathname.slice('/share/news/'.length).replace(/\/+$/, '');
+    let newsId = rawId;
+    try {
+      newsId = decodeURIComponent(rawId);
+    } catch (e) {
+      logServerNonFatal('share-news-decode', e);
+    }
+    const escapeHtml = (str) =>
+      String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
+    const storedNews = readStore('remote_news', NEWS_FILE, []);
+    const seedNews = readJsonFile(path.join(__dirname, 'news-seed.json'), []);
+    const allCandidates = [
+      ...(Array.isArray(storedNews) ? storedNews : []),
+      ...(Array.isArray(seedNews) ? seedNews : []),
+      ...DEFAULT_NEWS_ITEMS,
+    ];
+    const found = allCandidates.find((n) => n && String(n.id) === String(newsId)) || null;
+
+    const queryLang = String(url.searchParams.get('lang') || '').trim().toLowerCase();
+    const acceptLang = String(req.headers['accept-language'] || '').toLowerCase();
+    const useTr = queryLang ? queryLang === 'tr' : acceptLang.startsWith('tr') || !queryLang;
+
+    const itemTitle = found
+      ? (useTr ? found.translations?.tr?.title || found.title : found.titleEn || found.title)
+      : 'Royale HUB — Güncel Clash Royale Haberleri & Meta';
+    const itemSummary = found
+      ? (useTr
+          ? found.translations?.tr?.summary || found.summary
+          : found.summaryEn || found.summary)
+      : 'En güncel Clash Royale denge değişiklikleri, sezon haberleri ve topluluk desteleri Royale HUB uygulamasında!';
+    const itemBody = found
+      ? (useTr
+          ? found.translations?.tr?.fullContent || found.fullContent || itemSummary
+          : found.fullContentEn || found.fullContent || itemSummary)
+      : itemSummary;
+    const itemTag = found
+      ? (useTr ? found.tag : found.tagEn || found.tag)
+      : '📰 ROYALE HUB HABER';
+    const itemImage =
+      found?.imageUrl && /^https?:\/\//i.test(found.imageUrl) ? found.imageUrl : '';
+    let formattedDate = '';
+    if (found?.publishedAt) {
+      try {
+        const dt = new Date(found.publishedAt);
+        if (!Number.isNaN(dt.getTime())) {
+          formattedDate = dt.toLocaleString(useTr ? 'tr-TR' : 'en-US', {
+            day: 'numeric',
+            month: 'long',
+            year: 'numeric',
+            weekday: 'long',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          });
+        }
+      } catch (e) {
+        logServerNonFatal('share-news-date', e);
+      }
+    }
+    const safeId = encodeURIComponent(newsId || '');
+    const deepLink = `royalehub://news/${safeId}`;
+    const playUrl = 'https://play.google.com/store/apps/details?id=com.royalehub.decksstats';
+
+    const html = `<!DOCTYPE html>
+<html lang="${useTr ? 'tr' : 'en'}">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(itemTitle)} | Royale HUB</title>
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="Royale HUB: Decks & Stats" />
+  <meta property="og:title" content="${escapeHtml(itemTitle)}" />
+  <meta property="og:description" content="${escapeHtml(String(itemSummary).slice(0, 220))}" />
+  ${itemImage ? `<meta property="og:image" content="${escapeHtml(itemImage)}" />` : ''}
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top, #172038 0%, #0B1120 62%, #060911 100%);
+      color: #F8FAFC;
+      min-height: 100vh;
+      padding: 20px 14px 36px;
+      display: flex;
+      justify-content: center;
+    }
+    .wrap { width: 100%; max-width: 560px; }
+    .brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+      padding: 12px 16px;
+      background: rgba(19, 28, 49, 0.85);
+      border: 1px solid rgba(255, 184, 0, 0.35);
+      border-radius: 16px;
+    }
+    .brand-title { font-size: 18px; font-weight: 900; letter-spacing: 0.6px; }
+    .brand-title span { color: #FFB800; }
+    .brand-sub { color: #38BDF8; font-size: 11px; font-weight: 800; }
+    .card {
+      background: #131A2A;
+      border: 1px solid rgba(255, 184, 0, 0.32);
+      border-radius: 20px;
+      overflow: hidden;
+      box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+    }
+    .cover { width: 100%; max-height: 260px; object-fit: cover; display: block; background: #0B1120; }
+    .body { padding: 18px; }
+    .tag {
+      display: inline-block;
+      background: rgba(255, 184, 0, 0.16);
+      border: 1px solid rgba(255, 184, 0, 0.55);
+      color: #FDE047;
+      border-radius: 999px;
+      padding: 4px 11px;
+      font-size: 11px;
+      font-weight: 900;
+      margin-bottom: 10px;
+    }
+    .date { color: #94A3B8; font-size: 12px; font-weight: 700; margin-bottom: 10px; }
+    h1 { font-size: 21px; line-height: 1.32; font-weight: 900; margin-bottom: 12px; color: #FFFFFF; }
+    .text { color: #CBD5E1; font-size: 14px; line-height: 1.65; white-space: pre-line; margin-bottom: 16px; }
+    .cta-box {
+      background: linear-gradient(135deg, rgba(255, 184, 0, 0.14), rgba(56, 189, 248, 0.08));
+      border: 1px solid rgba(255, 184, 0, 0.45);
+      border-radius: 16px;
+      padding: 16px;
+      margin-top: 12px;
+      text-align: center;
+    }
+    .cta-hint { color: #E2E8F0; font-size: 13px; font-weight: 700; margin-bottom: 12px; line-height: 1.45; }
+    .btn-play {
+      display: block;
+      width: 100%;
+      background: linear-gradient(135deg, #FFB800, #F59E0B);
+      color: #0B1120;
+      text-decoration: none;
+      font-weight: 900;
+      font-size: 15px;
+      padding: 14px 16px;
+      border-radius: 12px;
+      box-shadow: 0 8px 20px rgba(255, 184, 0, 0.28);
+      margin-bottom: 10px;
+    }
+    .btn-open {
+      display: block;
+      width: 100%;
+      background: #1E293B;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      color: #7DD3FC;
+      text-decoration: none;
+      font-weight: 800;
+      font-size: 13px;
+      padding: 11px 14px;
+      border-radius: 12px;
+    }
+    .source { color: #64748B; font-size: 11px; margin-top: 14px; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="brand">
+      <div class="brand-title">ROYALE <span>HUB</span></div>
+      <div class="brand-sub">DECKS &amp; STATS</div>
+    </div>
+    <div class="card">
+      ${itemImage ? `<img class="cover" src="${escapeHtml(itemImage)}" alt="${escapeHtml(itemTitle)}" />` : ''}
+      <div class="body">
+        <div class="tag">${escapeHtml(itemTag)}</div>
+        ${formattedDate ? `<div class="date">🕒 ${escapeHtml(formattedDate)}</div>` : ''}
+        <h1>${escapeHtml(itemTitle)}</h1>
+        <div class="text">${escapeHtml(String(itemBody).slice(0, 1400))}${String(itemBody).length > 1400 ? '...' : ''}</div>
+        <div class="cta-box">
+          <div class="cta-hint">Canlı meta desteleri, arena kuralları, oyuncu analizi ve Clash Royale haberleri için uygulamayı indir!</div>
+          <a class="btn-play" href="${escapeHtml(playUrl)}">Google Play'den İndir (Royale HUB)</a>
+          <a class="btn-open" href="${escapeHtml(deepLink)}">Uygulamada Aç</a>
+        </div>
+        <div class="source">${found?.isAdmin ? 'Kaynak: Royale HUB Yönetici Duyurusu' : 'Kaynak: Clash Royale Resmi Duyurusu'}</div>
+      </div>
+    </div>
+  </div>
+  <script>
+    (function() {
+      var ua = navigator.userAgent || '';
+      if (/Android|iPhone|iPad|iPod/i.test(ua)) {
+        setTimeout(function() {
+          try { window.location.href = ${JSON.stringify(deepLink)}; } catch (e) { void e; }
+        }, 250);
+      }
+    })();
+  </script>
+</body>
+</html>`;
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(html);
+  }
+
   // HESAP VE VERİ SİLME WEB SAYFASI (/delete-account — Google Play Data Deletion)
   if (url.pathname === '/delete-account' || url.pathname === '/account-delete') {
     if (req.method === 'GET') {
