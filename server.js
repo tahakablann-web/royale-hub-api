@@ -3786,9 +3786,38 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    const buildCleanOgDescription = (rawSum, rawBody, titleStr, isTr) => {
+      const candidates = [
+        String(rawSum || '').trim(),
+        ...String(rawBody || '')
+          .split(/\n{2,}/)
+          .map((p) => p.replace(/\s+/g, ' ').trim())
+          .filter(Boolean),
+      ];
+      for (const cand of candidates) {
+        if (!cand || cand.toLowerCase() === String(titleStr || '').trim().toLowerCase()) continue;
+        // Skip stat-chain or header-only lines when looking for a crisp narrative sentence
+        const looksLikeStatMash =
+          (cand.match(/→/g) || []).length >= 2 ||
+          /^(Denge Güncellemesi|Balance Update|NERFS|BUFFS|REWORKS|ZAYIFLATMALAR|GÜÇLENDİRMELER)/i.test(cand);
+        if (looksLikeStatMash) continue;
+        const sentMatch = cand.match(/^(.{35,175}?[.!?])(?:\s|$)/);
+        if (sentMatch && sentMatch[1]) {
+          return sentMatch[1].trim();
+        }
+        if (cand.length >= 35 && cand.length <= 175) {
+          return cand;
+        }
+      }
+      return isTr
+        ? `${titleStr} — Güncel detaylar, kart değişiklikleri ve meta desteleri Royale HUB'da.`
+        : `${titleStr} — Full patch details, card changes & meta decks in Royale HUB.`;
+    };
+
     const teaserParagraphs = buildCleanTeaserParagraphs(itemBody, itemSummary, itemTitle);
-    const ogDesc = trimAtBoundary(itemSummary, 180);
+    const ogDesc = buildCleanOgDescription(itemSummary, itemBody, itemTitle, useTr);
     const safeId = encodeURIComponent(newsId || '');
+    const shareCanonicalUrl = `https://royale-hub-api.onrender.com/share/news/${safeId}`;
     const deepLink = `royalehub://news/${safeId}`;
     const playUrl = 'https://play.google.com/store/apps/details?id=com.royalehub.decksstats';
 
@@ -3864,9 +3893,14 @@ const server = http.createServer(async (req, res) => {
   <title>${escapeHtml(itemTitle)} | Royale HUB</title>
   <meta property="og:type" content="article" />
   <meta property="og:site_name" content="Royale HUB: Decks & Stats" />
+  <meta property="og:url" content="${escapeHtml(shareCanonicalUrl)}" />
   <meta property="og:title" content="${escapeHtml(itemTitle)}" />
   <meta property="og:description" content="${escapeHtml(ogDesc)}" />
   ${itemImage ? `<meta property="og:image" content="${escapeHtml(itemImage)}" />` : ''}
+  <meta name="twitter:card" content="${itemImage ? 'summary_large_image' : 'summary'}" />
+  <meta name="twitter:title" content="${escapeHtml(itemTitle)}" />
+  <meta name="twitter:description" content="${escapeHtml(ogDesc)}" />
+  ${itemImage ? `<meta name="twitter:image" content="${escapeHtml(itemImage)}" />` : ''}
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
