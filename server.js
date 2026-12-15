@@ -533,7 +533,7 @@ function writeStore(storeKey, filePath, data) {
   });
 }
 
-const NEWS_SCHEMA_VERSION = 6;
+const NEWS_SCHEMA_VERSION = 7;
 const NEWS_VERSION_FILE = path.join(DATA_DIR, 'news-version.json');
 const CLASH_BLOG_URL = 'https://supercell.com/en/games/clashroyale/blog/';
 const NEWS_SYNC_INTERVAL_MS = 25 * 60 * 1000;
@@ -661,20 +661,80 @@ function sortNewsArchive(list) {
   });
 }
 
+function htmlToCleanNewsText(raw) {
+  if (!raw) return '';
+  let text = String(raw);
+  // Decode common HTML entities first or after tag normalization
+  text = text
+    .replace(/\r\n/g, '\n')
+    // Block-level openings/closings become clean paragraph/line breaks
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/li>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '• ')
+    .replace(/<\/(?:p|div|h[1-6]|blockquote|ul|ol|section|article)>/gi, '\n\n')
+    .replace(/<(?:p|div|h[1-6]|blockquote|ul|ol|section|article)(?:\s[^>]*)?>/gi, '')
+    // Inline tags MUST stay inline and NEVER insert newlines
+    .replace(/<\/?(?:strong|em|b|i|u|s|span|a|code|small|mark|label|sub|sup)(?:\s[^>]*)?>/gi, '')
+    // Any other remaining HTML tag also strips inline without forcing a newline
+    .replace(/<[^>]+>/g, '');
+
+  text = text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&rsquo;|&lsquo;/gi, "'")
+    .replace(/&rdquo;|&ldquo;/gi, '"')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&rarr;/gi, '→');
+
+  return text
+    .split('\n')
+    .map((line) => line.replace(/[ \t]{2,}/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function formatNewsStatSpacing(text) {
+  let s = String(text || '');
+  if (!s) return '';
+  // Normalize whitespace inside percentage change parentheses like (-10 %) -> (-10%) or (-% 69) -> (-%69)
+  s = s.replace(/\(\s*([+-])\s*%\s*(\d+(?:[.,]\d+)?)\s*\)/g, '($1%$2)');
+  s = s.replace(/\(\s*([+-])\s*(\d+(?:[.,]\d+)?)\s*%\s*\)/g, '($1$2%)');
+  // Bind short stat units to preceding numeric values with non-breaking space
+  s = s.replace(
+    /(\d(?:[.,]\d+)?)\s+(s|sn\.?|sec|ms|tile|tiles|kare)(?![A-Za-zÇĞİÖŞÜçğıöşü0-9])/gi,
+    '$1\u00A0$2'
+  );
+  // Bind stat arrows (e.g. 266 → 81 or Slow→ Medium) with non-breaking spaces
+  s = s.replace(/([^\s\n])\s*(→|←)\s*([^\s\n])/g, '$1\u00A0$2\u00A0$3');
+  // Bind trailing percentage change badge (+%4 / (-%69) / (-10%)) directly to preceding value/unit
+  s = s.replace(
+    /([^\s\n\u00A0])\s*(\([+-](?:%\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?%)\))/g,
+    '$1\u00A0$2'
+  );
+  return s;
+}
+
 function extractRichTextNodes(node) {
   if (!node) return '';
   if (Array.isArray(node)) {
     return node.map((child) => extractRichTextNodes(child)).join('');
   }
   if (node.nodeType === 'text') {
-    return String(node.value || '');
+    const val = String(node.value || '');
+    return /<[^>]+>/.test(val) ? htmlToCleanNewsText(val) : val;
   }
   const inner = Array.isArray(node.content)
     ? node.content.map((child) => extractRichTextNodes(child)).join('')
     : '';
   const type = String(node.nodeType || '');
   if (type === 'list-item') {
-    const clean = inner.trim();
+    const clean = inner.replace(/\n+/g, ' ').replace(/[ \t]{2,}/g, ' ').trim();
     return clean ? `• ${clean}\n` : '';
   }
   if (
@@ -684,9 +744,10 @@ function extractRichTextNodes(node) {
     type === 'unordered-list' ||
     type === 'ordered-list'
   ) {
-    const clean = inner.trim();
+    const clean = inner.replace(/[ \t]{2,}/g, ' ').trim();
     return clean ? `${clean}\n\n` : '';
   }
+  // Inline nodes (hyperlink, asset-hyperlink, embedded-entry-inline, etc.) stay inline
   return inner;
 }
 
@@ -721,23 +782,32 @@ function extractSupercellArticleContent(pageProps, listArticle = {}) {
     }
   }
 
-  const fullContent = sections
-    .join('\n\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
-    .slice(0, 6500);
+  const fullContent = formatNewsStatSpacing(
+    sections
+      .join('\n\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+      .slice(0, 6500)
+  );
 
-  let summary = String(
-    pageProps?.openGraph?.description || listArticle?.descriptionForNewsArchive || ''
-  )
-    .replace(/\s+/g, ' ')
-    .trim();
+  let summary = formatNewsStatSpacing(
+    htmlToCleanNewsText(
+      pageProps?.openGraph?.description || listArticle?.descriptionForNewsArchive || ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
 
   if (summary.length < 70 && fullContent) {
     const cleanBody = fullContent.replace(/\s+/g, ' ').trim();
     if (cleanBody.length > summary.length) {
-      summary = cleanBody.slice(0, 260);
-      if (cleanBody.length > 260) summary += '...';
+      if (cleanBody.length <= 260) {
+        summary = cleanBody;
+      } else {
+        const cut = cleanBody.slice(0, 260);
+        const lastSpace = cut.lastIndexOf(' ');
+        summary = (lastSpace > 140 ? cut.slice(0, lastSpace) : cut).trim() + '...';
+      }
     }
   }
   if (!summary) {
@@ -753,7 +823,7 @@ function extractSupercellArticleContent(pageProps, listArticle = {}) {
   return {
     fullContent: fullContent || summary,
     summary,
-    highlights: highlights.slice(0, 6),
+    highlights: highlights.slice(0, 6).map((h) => formatNewsStatSpacing(h)),
     imageUrl: typeof imageUrl === 'string' && /^https?:\/\//i.test(imageUrl) ? imageUrl : '',
     publishedAt: pageProps?.publishDate || listArticle?.publishDate || new Date().toISOString(),
     title: String(pageProps?.title || listArticle?.title || '').trim(),
@@ -860,39 +930,109 @@ async function translateChunkClients5(chunk, sl, tl) {
 }
 
 function polishNewsTranslation(text, targetLang) {
-  const s = String(text || '').trim();
+  let s = String(text || '').trim();
   if (!s) return s;
   const tl = String(targetLang || '').trim().toLowerCase();
   if (tl === 'tr') {
-    return s
-      .replace(/\bBakiye Değişiklikleri\b/gi, 'Denge Değişiklikleri')
-      .replace(/\bBakiye Güncellemesi\b/gi, 'Denge Güncellemesi')
-      .replace(/\bBuz Sihirbazı\b/gi, 'Buz Büyücüsü')
-      .replace(/\bİsabet Puanı\b/gi, 'Can Puanı')
-      .replace(/\bGözleme Tetikleyicisi\b/gi, 'Pankek Tetikleyicisi');
+    const letterBefore = '(?<![A-Za-zÇĞİÖŞÜçğıöşü])';
+    const letterAfter = '(?![A-Za-zÇĞİÖŞÜçğıöşü])';
+    s = s
+      .replace(new RegExp(`${letterBefore}Bakiye Değişiklikleri${letterAfter}`, 'gi'), 'Denge Değişiklikleri')
+      .replace(new RegExp(`${letterBefore}Bakiye Güncellemesi${letterAfter}`, 'gi'), 'Denge Güncellemesi')
+      .replace(new RegExp(`${letterBefore}Buz Sihirbazı${letterAfter}`, 'gi'), 'Buz Büyücüsü')
+      .replace(new RegExp(`${letterBefore}İsabet Puanı${letterAfter}`, 'gi'), 'Can Puanı')
+      .replace(new RegExp(`${letterBefore}Gözleme Tetikleyicisi${letterAfter}`, 'gi'), 'Pankek Tetikleyicisi')
+      .replace(/^NERFS(\s*⬇️)?$/gim, 'ZAYIFLATMALAR$1')
+      .replace(/^BUFFS(\s*⬆️)?$/gim, 'GÜÇLENDİRMELER$1')
+      .replace(/^REWORKS(\s*🔃)?$/gim, 'YENİLEMELER$1')
+      .replace(/^GÜÇLENDİRMELER\b/gim, 'GÜÇLENDİRMELER');
   }
-  return s;
+  return formatNewsStatSpacing(s);
 }
 
-async function translatePlainText(text, targetLang, sourceLang = 'en') {
-  const clean = String(text || '').trim();
+function splitParagraphAtSentences(paragraph, maxLen = 1250) {
+  const clean = String(paragraph || '').trim();
+  if (!clean || clean.length <= maxLen) return clean ? [clean] : [];
+  // Prefer splitting at sentence boundaries, never arbitrarily mid-clause unless unavoidable
+  const sentences = clean.match(/[^.!?\n]+[.!?]+(?:\s+|$)|[^\n]+(?:\n|$)/g) || [clean];
+  const parts = [];
+  let buf = '';
+  for (const sent of sentences) {
+    const piece = sent.trim();
+    if (!piece) continue;
+    if (buf && buf.length + piece.length + 1 > maxLen) {
+      parts.push(buf.trim());
+      buf = '';
+    }
+    if (piece.length <= maxLen) {
+      buf = buf ? `${buf} ${piece}` : piece;
+    } else {
+      if (buf) {
+        parts.push(buf.trim());
+        buf = '';
+      }
+      let rem = piece;
+      while (rem.length > maxLen) {
+        let idx = rem.lastIndexOf('\n', maxLen);
+        if (idx < 350) idx = rem.lastIndexOf(' ', maxLen);
+        if (idx < 350) idx = maxLen;
+        parts.push(rem.slice(0, idx).trim());
+        rem = rem.slice(idx).trimStart();
+      }
+      if (rem) buf = rem;
+    }
+  }
+  if (buf.trim()) parts.push(buf.trim());
+  return parts;
+}
+
+async function translatePlainText(text, targetLang, sourceLang = 'en', options = {}) {
+  const clean = String(text || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   if (!clean) return '';
   const tl = mapTranslateTargetLang(targetLang);
   const sl = mapTranslateTargetLang(sourceLang);
-  if (!tl || tl === sl) return clean;
+  if (!tl || tl === sl) return formatNewsStatSpacing(clean);
 
+  const lineByLine = Boolean(options?.lineByLine);
   const chunks = [];
-  let remaining = clean;
-  while (remaining.length > 0) {
-    if (remaining.length <= 1000) {
-      chunks.push(remaining);
-      break;
+  if (lineByLine) {
+    const lines = clean.split('\n').map((l) => l.trim()).filter(Boolean);
+    let buf = '';
+    for (const ln of lines) {
+      if (buf && buf.length + ln.length + 1 > 950) {
+        chunks.push(buf);
+        buf = '';
+      }
+      buf = buf ? `${buf}\n${ln}` : ln;
     }
-    let splitIdx = remaining.lastIndexOf('\n', 1000);
-    if (splitIdx < 350) splitIdx = remaining.lastIndexOf(' ', 1000);
-    if (splitIdx < 350) splitIdx = 1000;
-    chunks.push(remaining.slice(0, splitIdx));
-    remaining = remaining.slice(splitIdx).trimStart();
+    if (buf) chunks.push(buf);
+  } else {
+    // Group ONLY whole paragraphs up to ~1250 chars so sentences are never split mid-phrase across translation requests
+    const paragraphs = clean.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+    let buf = '';
+    for (const para of paragraphs) {
+      if (para.length > 1250) {
+        if (buf) {
+          chunks.push(buf);
+          buf = '';
+        }
+        const subParas = splitParagraphAtSentences(para, 1250);
+        for (const sub of subParas) {
+          if (buf && buf.length + sub.length + 2 > 1250) {
+            chunks.push(buf);
+            buf = '';
+          }
+          buf = buf ? `${buf}\n\n${sub}` : sub;
+        }
+        continue;
+      }
+      if (buf && buf.length + para.length + 2 > 1250) {
+        chunks.push(buf);
+        buf = '';
+      }
+      buf = buf ? `${buf}\n\n${para}` : para;
+    }
+    if (buf) chunks.push(buf);
   }
 
   const outParts = [];
@@ -905,9 +1045,10 @@ async function translatePlainText(text, targetLang, sourceLang = 'en') {
       translated = await translateChunkMyMemory(chunk, sl, tl);
     }
     if (!translated) return null;
-    outParts.push(translated);
+    outParts.push(translated.trim());
   }
-  return polishNewsTranslation(outParts.join('\n').trim(), targetLang);
+  const joined = outParts.join(lineByLine ? '\n' : '\n\n').replace(/\n{3,}/g, '\n\n').trim();
+  return polishNewsTranslation(joined, targetLang);
 }
 
 async function translateNewsItemToLang(item, targetLang) {
@@ -915,8 +1056,15 @@ async function translateNewsItemToLang(item, targetLang) {
   const tl = String(targetLang || 'en').trim().toLowerCase();
   const srcLang = String(item.sourceLang || 'en').trim().toLowerCase();
   if (!tl || tl === srcLang) return false;
-  if (tl === 'en' && item.titleEn && item.summaryEn) return false;
-  if (item.translations?.[tl]?.title && item.translations?.[tl]?.summary) return false;
+  if (tl === 'en' && item.titleEn && item.summaryEn && Number(item.parserVersion || 0) >= NEWS_SCHEMA_VERSION) return false;
+  const cachedTr = item.translations?.[tl];
+  if (
+    cachedTr?.title &&
+    cachedTr?.summary &&
+    (!String(item.id || '').startsWith('sc-blog-') || Number(cachedTr.parserVersion || 0) >= NEWS_SCHEMA_VERSION)
+  ) {
+    return false;
+  }
 
   const baseTitle = srcLang === 'tr' ? item.title : item.titleEn || item.title;
   const baseSummary = srcLang === 'tr' ? item.summary : item.summaryEn || item.summary;
@@ -930,7 +1078,7 @@ async function translateNewsItemToLang(item, targetLang) {
   const [trTitleRaw, trSummaryRaw] = await Promise.all([
     translatePlainText(baseTitle, tl, srcLang),
     baseSummary && baseSummary !== baseTitle
-      ? translatePlainText(baseSummary.slice(0, 440), tl, srcLang)
+      ? translatePlainText(baseSummary.slice(0, 600), tl, srcLang)
       : Promise.resolve(''),
   ]);
   if (!trTitleRaw && !trSummaryRaw) return false;
@@ -940,16 +1088,16 @@ async function translateNewsItemToLang(item, targetLang) {
 
   let trHighlights = baseHighlights;
   if (baseHighlights.length > 0) {
-    const hlAttempt = await translatePlainText(baseHighlights.slice(0, 4).join('\n'), tl, srcLang);
+    const hlAttempt = await translatePlainText(baseHighlights.slice(0, 6).join('\n'), tl, srcLang, { lineByLine: true });
     if (hlAttempt) {
-      const splitHl = hlAttempt.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const splitHl = hlAttempt.split(/\r?\n/).map((s) => formatNewsStatSpacing(s.trim())).filter(Boolean);
       if (splitHl.length > 0) trHighlights = splitHl;
     }
   }
 
   let trFull = trSummary;
   if (baseFull && baseFull !== baseSummary) {
-    const fullAttempt = await translatePlainText(baseFull.slice(0, 2600), tl, srcLang);
+    const fullAttempt = await translatePlainText(baseFull.slice(0, 6500), tl, srcLang);
     if (fullAttempt) trFull = fullAttempt;
   }
 
@@ -958,16 +1106,17 @@ async function translateNewsItemToLang(item, targetLang) {
   }
   item.translations[tl] = {
     title: trTitle,
-    summary: trSummary,
-    fullContent: trFull,
-    highlights: trHighlights,
+    summary: formatNewsStatSpacing(trSummary),
+    fullContent: formatNewsStatSpacing(trFull),
+    highlights: Array.isArray(trHighlights) ? trHighlights.map((h) => formatNewsStatSpacing(h)) : [],
+    parserVersion: NEWS_SCHEMA_VERSION,
     translatedAt: new Date().toISOString(),
   };
   if (tl === 'en') {
     item.titleEn = trTitle;
-    item.summaryEn = trSummary;
-    item.fullContentEn = trFull;
-    if (trHighlights.length > 0) item.highlightsEn = trHighlights;
+    item.summaryEn = formatNewsStatSpacing(trSummary);
+    item.fullContentEn = formatNewsStatSpacing(trFull);
+    if (trHighlights.length > 0) item.highlightsEn = trHighlights.map((h) => formatNewsStatSpacing(h));
   }
   return true;
 }
@@ -1031,6 +1180,7 @@ async function syncOfficialClashRoyaleNews({ force = false, prewarmLangs = ['tr'
             if (
               !force &&
               existing &&
+              Number(existing.parserVersion || 0) >= NEWS_SCHEMA_VERSION &&
               existing.fullContent &&
               existing.imageUrl &&
               existing.publishedAt === art.publishDate
@@ -1091,9 +1241,13 @@ async function syncOfficialClashRoyaleNews({ force = false, prewarmLangs = ['tr'
               fullContentEn: fullContent,
               highlights: parsedDetail?.highlights || [],
               highlightsEn: parsedDetail?.highlights || [],
+              parserVersion: NEWS_SCHEMA_VERSION,
               imageUrl,
               sourceUrl,
-              translations: existing?.translations || {},
+              translations:
+                Number(existing?.parserVersion || 0) >= NEWS_SCHEMA_VERSION
+                  ? existing?.translations || {}
+                  : {},
             };
           })
         );
@@ -1105,7 +1259,13 @@ async function syncOfficialClashRoyaleNews({ force = false, prewarmLangs = ['tr'
       if (fetchedOfficial.length > 0) {
         for (const preLang of prewarmLangs) {
           if (!preLang || preLang === 'en') continue;
-          const untranslated = fetchedOfficial.filter((it) => !it.translations?.[preLang]?.title).slice(0, 6);
+          const untranslated = fetchedOfficial
+            .filter(
+              (it) =>
+                !it.translations?.[preLang]?.title ||
+                Number(it.translations?.[preLang]?.parserVersion || 0) < NEWS_SCHEMA_VERSION
+            )
+            .slice(0, 6);
           for (let j = 0; j < untranslated.length; j += 3) {
             await Promise.all(
               untranslated.slice(j, j + 3).map((it) => translateNewsItemToLang(it, preLang))
@@ -1164,23 +1324,33 @@ async function ensureMetaPoolSchemaVersion() {
     const existingNews = readStore('remote_news', NEWS_FILE, []);
     const seedNewsPath = path.join(__dirname, 'news-seed.json');
     const seededNews = readJsonFile(seedNewsPath, []);
+    const pinnedById = new Map();
     const mergedNewsMap = new Map();
     for (const item of Array.isArray(existingNews) ? existingNews : []) {
       if (!item || !item.id || String(item.id).startsWith('official-') || /^news-[123]$/.test(String(item.id))) continue;
+      if (item.pinned) pinnedById.set(String(item.id), true);
+      // Discard older sc-blog-* cached text/translations so clean parser & seed take over
+      if (String(item.id).startsWith('sc-blog-') && Number(item.parserVersion || 0) < NEWS_SCHEMA_VERSION) {
+        continue;
+      }
       mergedNewsMap.set(item.id, item);
     }
     for (const sItem of Array.isArray(seededNews) ? seededNews : []) {
       if (!sItem || !sItem.id) continue;
+      const isPinned = Boolean(pinnedById.get(String(sItem.id)) || sItem.pinned);
       const cur = mergedNewsMap.get(sItem.id);
-      if (cur) {
+      if (cur && Number(cur.parserVersion || 0) >= NEWS_SCHEMA_VERSION) {
         mergedNewsMap.set(sItem.id, {
           ...sItem,
           ...cur,
-          pinned: Boolean(cur.pinned),
+          pinned: isPinned,
           translations: { ...(sItem.translations || {}), ...(cur.translations || {}) },
         });
       } else {
-        mergedNewsMap.set(sItem.id, sItem);
+        mergedNewsMap.set(sItem.id, {
+          ...sItem,
+          pinned: isPinned,
+        });
       }
     }
     const nextNewsList = sortNewsArchive(Array.from(mergedNewsMap.values())).slice(0, 60);
@@ -3570,23 +3740,27 @@ const server = http.createServer(async (req, res) => {
     const acceptLang = String(req.headers['accept-language'] || '').toLowerCase();
     const useTr = queryLang ? queryLang === 'tr' : acceptLang.startsWith('tr') || !queryLang;
 
-    const itemTitle = found
+    const rawItemTitle = found
       ? (useTr ? found.translations?.tr?.title || found.title : found.titleEn || found.title)
       : useTr
       ? 'Royale HUB — Güncel Clash Royale Haberleri & Meta'
       : 'Royale HUB — Clash Royale News & Meta Tracker';
-    const itemSummary = found
+    const rawItemSummary = found
       ? (useTr
           ? found.translations?.tr?.summary || found.summary
           : found.summaryEn || found.summary)
       : useTr
       ? 'En güncel Clash Royale denge değişiklikleri, sezon haberleri ve topluluk desteleri Royale HUB uygulamasında!'
       : 'Live Clash Royale balance updates, season news, and personalized meta decks inside Royale HUB!';
-    const itemBody = found
+    const rawItemBody = found
       ? (useTr
-          ? found.translations?.tr?.fullContent || found.fullContent || itemSummary
-          : found.fullContentEn || found.fullContent || itemSummary)
-      : itemSummary;
+          ? found.translations?.tr?.fullContent || found.fullContent || rawItemSummary
+          : found.fullContentEn || found.fullContent || rawItemSummary)
+      : rawItemSummary;
+    const shareLangCode = useTr ? 'tr' : 'en';
+    const itemTitle = polishNewsTranslation(rawItemTitle, shareLangCode);
+    const itemSummary = formatNewsStatSpacing(polishNewsTranslation(rawItemSummary, shareLangCode));
+    const itemBody = formatNewsStatSpacing(polishNewsTranslation(rawItemBody, shareLangCode));
     const itemTag = found
       ? (useTr ? found.tag : found.tagEn || found.tag)
       : '📰 ROYALE HUB';
@@ -6414,7 +6588,12 @@ const server = http.createServer(async (req, res) => {
         const srcLang = String(it.sourceLang || 'en').toLowerCase();
         if (!reqLang || reqLang === srcLang) return false;
         if (reqLang === 'en' && it.titleEn && it.summaryEn) return false;
-        return !it.translations?.[reqLang]?.title;
+        const tr = it.translations?.[reqLang];
+        if (!tr?.title) return true;
+        if (String(it.id || '').startsWith('sc-blog-') && Number(tr.parserVersion || 0) < NEWS_SCHEMA_VERSION) {
+          return true;
+        }
+        return false;
       })
       .slice(0, 8);
 
@@ -6468,10 +6647,12 @@ const server = http.createServer(async (req, res) => {
         pinned: Boolean(rawItem.pinned),
         tag: locTag,
         tagColor: rawItem.tagColor || catMeta.color,
-        title: locTitle,
-        summary: locSummary,
-        fullContent: locFull,
-        highlights: locHighlights,
+        title: polishNewsTranslation(locTitle, reqLang),
+        summary: formatNewsStatSpacing(polishNewsTranslation(locSummary, reqLang)),
+        fullContent: formatNewsStatSpacing(polishNewsTranslation(locFull, reqLang)),
+        highlights: Array.isArray(locHighlights)
+          ? locHighlights.map((hl) => formatNewsStatSpacing(polishNewsTranslation(hl, reqLang)))
+          : [],
         imageUrl: rawItem.imageUrl || '',
         sourceUrl: rawItem.sourceUrl || rawItem.articleUrl || '',
       };
