@@ -8277,8 +8277,14 @@ const server = http.createServer(async (req, res) => {
             );
           }
         }
+        const enrichedCached = cached.nemesisSummary
+          ? cached
+          : {
+              ...cached,
+              nemesisSummary: computePlayerNemesisSummary(cached.recentBattles),
+            };
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify(cached));
+        return res.end(JSON.stringify(enrichedCached));
       }
 
       const [profileRes, battlesRes] = await Promise.all([
@@ -8286,12 +8292,14 @@ const server = http.createServer(async (req, res) => {
         fetchFromSupercell(`/players/${encodedTag}/battlelog`, customKey),
       ]);
 
+      const recentBattlesList = Array.isArray(battlesRes.data)
+        ? battlesRes.data.slice(0, 25)
+        : [];
       const payload = {
         profile: profileRes.data,
         upcomingChests: [],
-        recentBattles: Array.isArray(battlesRes.data)
-          ? battlesRes.data.slice(0, 25)
-          : [],
+        recentBattles: recentBattlesList,
+        nemesisSummary: computePlayerNemesisSummary(recentBattlesList),
       };
 
       if (profileRes.status === 200 && (profileRes.data?.tag || profileRes.data?.name)) {
@@ -8427,6 +8435,253 @@ if (require.main === module) {
   });
 }
 
+const SERVER_NEMESIS_WIN_CON_NAMES = new Set([
+  'hog rider',
+  'goblin barrel',
+  'balloon',
+  'royal giant',
+  'golem',
+  'lava hound',
+  'graveyard',
+  'x-bow',
+  'mortar',
+  'miner',
+  'goblin drill',
+  'ram rider',
+  'battle ram',
+  'three musketeers',
+  'elixir golem',
+  'giant',
+  'electro giant',
+  'wall breakers',
+  'royal hogs',
+]);
+
+const SERVER_NEMESIS_HEAVY_THREAT_NAMES = new Set([
+  'mega knight',
+  'p.e.k.k.a',
+  'sparky',
+  'elite barbarians',
+  'boss bandit',
+  'giant skeleton',
+  'executioner',
+  'bowler',
+  'electro dragon',
+  'inferno dragon',
+  'witch',
+  'night witch',
+  'lumberjack',
+  'prince',
+  'dark prince',
+  'bandit',
+  'royal ghost',
+  'magic archer',
+  'mother witch',
+  'little prince',
+  'archer queen',
+  'golden knight',
+  'skeleton king',
+  'mighty miner',
+  'monk',
+  'goblinstein',
+]);
+
+const SERVER_NEMESIS_EXCLUDED_NAMES = new Set([
+  'cannon',
+  'tesla',
+  'inferno tower',
+  'bomb tower',
+  'tombstone',
+  'goblin hut',
+  'barbarian hut',
+  'goblin cage',
+  'elixir collector',
+  'furnace',
+  'arrows',
+  'zap',
+  'the log',
+  'barbarian barrel',
+  'giant snowball',
+  'tornado',
+  'fireball',
+  'poison',
+  'lightning',
+  'rocket',
+  'earthquake',
+  'freeze',
+  'rage',
+  'clone',
+  'mirror',
+  'royal delivery',
+  'void',
+  'goblin curse',
+  'vines',
+  'skeletons',
+  'ice spirit',
+  'electro spirit',
+  'fire spirit',
+  'heal spirit',
+  'ice golem',
+  'bats',
+  'spear goblins',
+  'goblins',
+  'bomber',
+]);
+
+const SERVER_NEMESIS_CYCLE_NAMES = new Set([
+  'skeletons',
+  'ice spirit',
+  'electro spirit',
+  'fire spirit',
+  'heal spirit',
+  'ice golem',
+  'bats',
+  'spear goblins',
+  'goblins',
+  'bomber',
+  'the log',
+  'zap',
+  'giant snowball',
+  'rage',
+  'barbarian barrel',
+  'wall breakers',
+  'suspicious bush',
+]);
+
+function normalizeServerNemesisCardName(rawName) {
+  return String(rawName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:hero|evolved)\s+/i, '')
+    .replace(/\s+evolution$/i, '')
+    .trim();
+}
+
+function computePlayerNemesisSummary(recentBattles = []) {
+  const sample = Array.isArray(recentBattles) ? recentBattles.slice(0, 25) : [];
+  const stats = new Map();
+  let lossCount = 0;
+  let cheapCardsInLosses = 0;
+  let totalCardsInLosses = 0;
+  let cycleHeavyLosses = 0;
+
+  sample.forEach((b) => {
+    if (!b) return;
+    const team = b.team?.[0] || {};
+    const opp = b.opponent?.[0] || {};
+    const myCrowns = Number(team.crowns ?? b.myCrowns ?? 0);
+    const oppCrowns = Number(opp.crowns ?? b.oppCrowns ?? 0);
+    const outcome =
+      b.outcome ||
+      (myCrowns > oppCrowns ? 'win' : myCrowns < oppCrowns ? 'loss' : 'draw');
+    if (outcome === 'draw') return;
+    const isWin = outcome === 'win';
+    const isLoss = outcome === 'loss';
+    const rawDelta = Number(
+      b.numericTrophyChange ?? team.trophyChange ?? (isLoss ? -28 : 30)
+    );
+    const battleDelta = Number.isFinite(rawDelta) ? rawDelta : isLoss ? -28 : 30;
+    const oppCards = Array.isArray(b.opponentCards)
+      ? b.opponentCards
+      : Array.isArray(opp.cards)
+      ? opp.cards
+      : [];
+
+    if (isLoss && oppCards.length > 0) {
+      lossCount += 1;
+      let lossCheap = 0;
+      let lossElixirSum = 0;
+      oppCards.forEach((oc) => {
+        const baseName = normalizeServerNemesisCardName(oc?.nameEn || oc?.name);
+        const elixir = Number(oc?.elixirCost ?? oc?.elixir ?? 3);
+        totalCardsInLosses += 1;
+        lossElixirSum += elixir;
+        if (elixir <= 2 || SERVER_NEMESIS_CYCLE_NAMES.has(baseName)) {
+          cheapCardsInLosses += 1;
+          lossCheap += 1;
+        }
+      });
+      if (lossCheap >= 2 || lossElixirSum / oppCards.length <= 3.2) {
+        cycleHeavyLosses += 1;
+      }
+    }
+
+    const seenInBattle = new Set();
+    oppCards.forEach((oc) => {
+      if (!oc) return;
+      const baseName = normalizeServerNemesisCardName(oc.nameEn || oc.name);
+      if (!baseName || seenInBattle.has(baseName)) return;
+      seenInBattle.add(baseName);
+      if (SERVER_NEMESIS_EXCLUDED_NAMES.has(baseName)) return;
+      const isWinCon = SERVER_NEMESIS_WIN_CON_NAMES.has(baseName);
+      const isHeavy = SERVER_NEMESIS_HEAVY_THREAT_NAMES.has(baseName);
+      if (!isWinCon && !isHeavy) return;
+
+      const cur = stats.get(baseName) || {
+        id: oc.id || null,
+        nameEn: oc.nameEn || oc.name || baseName,
+        elixir: Number(oc.elixirCost ?? oc.elixir ?? 4),
+        isWinCon,
+        threatRole: isWinCon ? 'primary' : 'support',
+        wins: 0,
+        losses: 0,
+        netTrophyDelta: 0,
+      };
+      if (isWin) cur.wins += 1;
+      if (isLoss) cur.losses += 1;
+      cur.netTrophyDelta += battleDelta;
+      stats.set(baseName, cur);
+    });
+  });
+
+  const computed = Array.from(stats.values()).map((e) => {
+    const total = e.wins + e.losses;
+    const lossRate = total > 0 ? Math.round((e.losses / total) * 100) : 0;
+    const roleMult = e.isWinCon ? 1.45 : 1.0;
+    const trophyWeight = Math.max(0, -e.netTrophyDelta) / 30;
+    const threatScore = Math.round(
+      (e.losses * (lossRate / 100) * 18 + trophyWeight * 8) *
+        (total >= 4 ? 1.15 : 1.0) *
+        roleMult
+    );
+    return { ...e, total, lossRate, threatScore };
+  });
+
+  const strictThreats = computed
+    .filter((e) => e.total >= 3 && e.losses > e.wins)
+    .sort((a, b) => b.threatScore - a.threatScore || b.losses - a.losses)
+    .slice(0, 3);
+  const topThreats =
+    strictThreats.length > 0
+      ? strictThreats
+      : computed
+          .filter((e) => e.total >= 3 && e.losses >= 2)
+          .sort(
+            (a, b) =>
+              b.lossRate - a.lossRate ||
+              b.losses - a.losses ||
+              b.threatScore - a.threatScore
+          )
+          .slice(0, 3);
+
+  const cyclePressureDetected =
+    lossCount >= 2 &&
+    totalCardsInLosses > 0 &&
+    (cheapCardsInLosses / totalCardsInLosses >= 0.18 ||
+      cycleHeavyLosses / lossCount >= 0.4);
+
+  return {
+    topThreats,
+    cyclePressureDetected,
+    cycleStats: {
+      lossCount,
+      cheapCardsInLosses,
+      totalCardsInLosses,
+      cycleHeavyLosses,
+    },
+  };
+}
+
 module.exports = {
   buildFallbackArenaDecks,
   buildBilingualDeckTitle,
@@ -8440,5 +8695,6 @@ module.exports = {
   getOfficialCardIndexes,
   fetchFromSupercell,
   getOfficialLocations,
+  computePlayerNemesisSummary,
   SUPERCELL_API_KEY,
 };
