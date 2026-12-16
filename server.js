@@ -82,6 +82,156 @@ const ADMIN_TAGS = (process.env.ADMIN_TAGS || '#2P29Q0UU2')
   .map((s) => s.trim().toUpperCase())
   .filter(Boolean);
 
+const MAIL_WEBHOOK_URL =
+  (process.env.MAIL_WEBHOOK_URL || '').trim() ||
+  'https://script.google.com/macros/s/AKfycbw-znYesMBOJxGCQ1MiALNblerHPMYPQeMcjrpp35YiDvnLf3gDcg1c5k3FahocK-9tUA/exec';
+const MAIL_WEBHOOK_SECRET =
+  (process.env.MAIL_WEBHOOK_SECRET || '').trim() ||
+  'royalehub_gizli_kod_2026';
+
+const OTP_TTL_SEC = 900;
+const OTP_RESEND_COOLDOWN_MS = 30 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const localRegOtpMap = new Map();
+
+function normalizePlayerTag(raw) {
+  let s = String(raw || '').trim().toUpperCase().replace(/O/g, '0');
+  if (!s) return '';
+  if (!s.startsWith('#')) s = `#${s}`;
+  return s;
+}
+
+function isValidPlayerTagFormat(tag) {
+  return /^#[0-9A-Z]{3,14}$/.test(String(tag || ''));
+}
+
+function findUserByEmail(users, email) {
+  const target = String(email || '').trim().toLowerCase();
+  if (!target) return null;
+  return (users || []).find((u) => String(u?.email || '').trim().toLowerCase() === target) || null;
+}
+
+function findUserByTag(users, normalizedTag, excludeUserId = '') {
+  const target = normalizePlayerTag(normalizedTag);
+  if (!target) return null;
+  return (
+    (users || []).find((u) => {
+      if (!u || (excludeUserId && u.userId === excludeUserId)) return false;
+      const t1 = normalizePlayerTag(u.tag);
+      const t2 = normalizePlayerTag(u.trackedTag);
+      return t1 === target || t2 === target;
+    }) || null
+  );
+}
+
+function regOtpRedisKey(email) {
+  return `rh_reg_otp:${String(email || '').trim().toLowerCase()}`;
+}
+
+async function getRegOtpRecord(email) {
+  const key = regOtpRedisKey(email);
+  if (CLOUD_STORE_ENABLED) {
+    const res = await upstashCommand(['GET', key]);
+    if (res && typeof res.result === 'string' && res.result) {
+      try {
+        return JSON.parse(res.result);
+      } catch (e) {
+        logServerNonFatal('otp-parse', e);
+        return null;
+      }
+    }
+    return null;
+  }
+  const entry = localRegOtpMap.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    localRegOtpMap.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+async function setRegOtpRecord(email, data, ttlSec = OTP_TTL_SEC) {
+  const key = regOtpRedisKey(email);
+  const safeTtl = Math.max(10, Math.floor(Number(ttlSec) || OTP_TTL_SEC));
+  if (CLOUD_STORE_ENABLED) {
+    const res = await upstashCommand(['SET', key, JSON.stringify(data), 'EX', String(safeTtl)]);
+    return Boolean(res && !res.error);
+  }
+  localRegOtpMap.set(key, {
+    data,
+    expiresAt: Date.now() + safeTtl * 1000,
+  });
+  return true;
+}
+
+async function deleteRegOtpRecord(email) {
+  const key = regOtpRedisKey(email);
+  if (CLOUD_STORE_ENABLED) {
+    await upstashCommand(['DEL', key]);
+  }
+  localRegOtpMap.delete(key);
+}
+
+function buildRegOtpEmailHtml(code, playerMeta = {}) {
+  const safeName = sanitizeChatText(playerMeta.name || '', 32);
+  const safeTag = String(playerMeta.tag || '');
+  const safeTrophies = typeof playerMeta.trophies === 'number' ? playerMeta.trophies : null;
+  return `<!DOCTYPE html>
+<html lang="tr">
+<head><meta charset="UTF-8" /></head>
+<body style="margin:0;padding:24px;background:#0B0F19;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#E2E8F0;">
+  <div style="max-width:480px;margin:0 auto;background:#131B2E;border:1px solid rgba(255,184,0,0.35);border-radius:16px;padding:28px;text-align:center;">
+    <div style="font-size:22px;font-weight:900;color:#FFB800;letter-spacing:0.6px;margin-bottom:6px;">ROYALE HUB</div>
+    <div style="font-size:13px;color:#94A3B8;margin-bottom:20px;">E-posta Doğrulama Kodu</div>
+    <div style="background:#0B1120;border:1px dashed rgba(255,184,0,0.55);border-radius:12px;padding:18px 12px;margin:0 auto 18px;">
+      <div style="font-size:32px;font-weight:900;letter-spacing:8px;color:#FDE047;font-family:monospace;">${code}</div>
+    </div>
+    ${safeName ? `<div style="font-size:13px;color:#CBD5E1;margin-bottom:14px;">Bağlanacak Hesap: <strong style="color:#FFFFFF;">${safeName}</strong> (${safeTag})${safeTrophies !== null ? ` • 🏆 ${safeTrophies}` : ''}</div>` : ''}
+    <p style="font-size:13px;line-height:1.5;color:#94A3B8;margin:0 0 8px;">Bu tek kullanımlık kod <strong style="color:#F8FAFC;">15 dakika</strong> boyunca geçerlidir.</p>
+    <p style="font-size:11px;color:#64748B;margin:0;">Bu işlemi sen başlatmadıysan bu e-postayı görmezden gelebilirsin.</p>
+  </div>
+</body>
+</html>`;
+}
+
+async function sendRegOtpMailWebhook(email, code, playerMeta = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 14000);
+  try {
+    const htmlBody = buildRegOtpEmailHtml(code, playerMeta);
+    const resp = await fetch(MAIL_WEBHOOK_URL, {
+      method: 'POST',
+      redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        secret: MAIL_WEBHOOK_SECRET,
+        to: email,
+        subject: 'Royale HUB - E-posta Doğrulama Kodu',
+        html: htmlBody,
+      }),
+      signal: controller.signal,
+    });
+    const text = await resp.text();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch (e) {
+      parsed = null;
+    }
+    if (!resp.ok || !parsed || parsed.ok !== true) {
+      logServerNonFatal('mail-webhook', new Error(`status=${resp.status} body=${String(text).slice(0, 180)}`));
+      return { ok: false, status: resp.status, body: parsed || text };
+    }
+    return { ok: true, data: parsed };
+  } catch (err) {
+    logServerNonFatal('mail-webhook', err);
+    return { ok: false, error: err?.message || 'MAIL_WEBHOOK_ERROR' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const DEFAULT_NEWS_ITEMS = [
   {
     id: 'news-1',
@@ -4682,7 +4832,9 @@ const server = http.createServer(async (req, res) => {
           userTag: authUser?.tag || null,
           topic: String(parsed.topic || 'Genel Destek').slice(0, 60),
           contact: String(parsed.contact || '').slice(0, 120),
-          playerTag: String(parsed.playerTag || authUser?.tag || '').slice(0, 20),
+          playerTag: authUser?.tag
+            ? String(authUser.tag).slice(0, 20)
+            : String(parsed.playerTag || '').slice(0, 20),
           message: messageText,
           adminReply: null,
           repliedAt: null,
@@ -4699,9 +4851,54 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 1) E-POSTA İLE KAYIT OL (KURTARMA KELİMELİ & ZORUNLU CLASH ROYALE #TAG) (/api/auth/register)
-  if (url.pathname === '/api/auth/register' && req.method === 'POST') {
-    if (isRateLimited(req, 'auth_register', 10, 60 * 1000)) {
+  // 0.5) KAYIT ÖNCESİ CANLI OYUNCU ÖNİZLEME (/api/auth/player-preview/:tag)
+  if (url.pathname.startsWith('/api/auth/player-preview/') && req.method === 'GET') {
+    const authViewer = getAuthUserFromRequest(req);
+    if (isRateLimited(req, 'auth_player_preview', 45, 60 * 1000, authViewer)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
+    const rawTag = decodeURIComponent(url.pathname.replace('/api/auth/player-preview/', ''));
+    const optTag = normalizePlayerTag(rawTag);
+    if (!optTag || !isValidPlayerTagFormat(optTag)) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'INVALID_CR_TAG' }));
+    }
+    try {
+      const scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey, { maxRetries: 1 });
+      if (scRes.status === 404) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'TAG_NOT_FOUND' }));
+      }
+      if (scRes.status !== 200 || !scRes.data?.tag || !scRes.data?.name) {
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
+      }
+      const users = readStore('auth_users', USERS_FILE, []);
+      const existingByTag = findUserByTag(users, scRes.data.tag);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          alreadyRegistered: Boolean(existingByTag),
+          player: {
+            tag: scRes.data.tag,
+            name: sanitizeChatText(scRes.data.name, 24) || scRes.data.name,
+            trophies: typeof scRes.data.trophies === 'number' ? scRes.data.trophies : 0,
+            clanName: scRes.data.clan?.name || null,
+          },
+        })
+      );
+    } catch (e) {
+      logServerNonFatal('auth-player-preview', e);
+      res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
+    }
+  }
+
+  // 1A) KAYIT İÇİN 6 HANELİ E-POSTA DOĞRULAMA KODU GÖNDER (/api/auth/send-register-code)
+  if (url.pathname === '/api/auth/send-register-code' && req.method === 'POST') {
+    if (isRateLimited(req, 'auth_send_reg_code', 12, 60 * 1000)) {
       res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
     }
@@ -4710,7 +4907,7 @@ const server = http.createServer(async (req, res) => {
       const email = String(parsed.email || '').trim().toLowerCase();
       const password = String(parsed.password || '');
       const recoveryAnswer = String(parsed.recoveryAnswer || '').trim().toLowerCase();
-      let optTag = String(parsed.tag || '').trim().toUpperCase().replace(/O/g, '0');
+      const optTag = normalizePlayerTag(parsed.tag);
 
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -4728,48 +4925,220 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'CR_TAG_REQUIRED' }));
       }
-      if (!optTag.startsWith('#')) optTag = `#${optTag}`;
-      if (!/^#[0-9A-Z]{3,14}$/.test(optTag)) {
+      if (!isValidPlayerTagFormat(optTag)) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'INVALID_CR_TAG' }));
       }
 
       const users = [...readStore('auth_users', USERS_FILE, [])];
-      if (users.some((u) => u.email === email)) {
+      if (findUserByEmail(users, email)) {
         res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'EMAIL_ALREADY_EXISTS' }));
+        return res.end(JSON.stringify({ error: 'EMAIL_ALREADY_REGISTERED' }));
       }
       if (ADMIN_TAGS.includes(optTag) && !ADMIN_EMAILS.includes(email)) {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'TAG_RESERVED' }));
       }
-
-      const customHandle = sanitizeChatText(parsed.username || parsed.nickname || '', 24);
-      if (customHandle.length < 3) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'USERNAME_TOO_SHORT' }));
+      if (findUserByTag(users, optTag)) {
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
       }
-      const isVerifiedOwner = isUserAdmin({ email, tag: optTag });
 
-      let crMeta = { tag: optTag, trophies: null, clanName: null };
-      let accountName = customHandle;
+      const existingOtp = await getRegOtpRecord(email);
+      if (existingOtp && Date.now() - Number(existingOtp.sentAt || 0) < OTP_RESEND_COOLDOWN_MS) {
+        const retryAfterSec = Math.max(
+          1,
+          Math.ceil((OTP_RESEND_COOLDOWN_MS - (Date.now() - Number(existingOtp.sentAt || 0))) / 1000)
+        );
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'OTP_COOLDOWN', retryAfterSec }));
+      }
+
+      let scRes;
       try {
-        const scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey);
-        if (scRes.status === 404) {
-          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify({ error: 'TAG_NOT_FOUND' }));
-        }
-        if (scRes.status === 200 && scRes.data?.tag) {
-          crMeta = {
+        scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey);
+      } catch (scErr) {
+        logServerNonFatal('send-reg-code-sc', scErr);
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
+      }
+      if (scRes.status === 404) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'TAG_NOT_FOUND' }));
+      }
+      if (scRes.status !== 200 || !scRes.data?.tag || !scRes.data?.name) {
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
+      }
+
+      if (findUserByTag(users, scRes.data.tag)) {
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
+      }
+
+      const code = String(crypto.randomInt(100000, 1000000));
+      const otpPayload = {
+        code,
+        sentAt: Date.now(),
+        attempts: 0,
+        email,
+        tag: scRes.data.tag,
+      };
+      const savedOk = await setRegOtpRecord(email, otpPayload, OTP_TTL_SEC);
+      if (!savedOk) {
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'OTP_STORE_UNAVAILABLE' }));
+      }
+
+      const mailRes = await sendRegOtpMailWebhook(email, code, {
+        name: scRes.data.name,
+        tag: scRes.data.tag,
+        trophies: typeof scRes.data.trophies === 'number' ? scRes.data.trophies : null,
+      });
+      if (!mailRes.ok) {
+        await deleteRegOtpRecord(email);
+        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'MAIL_SEND_FAILED' }));
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          email,
+          cooldownSec: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
+          expiresInSec: OTP_TTL_SEC,
+          playerPreview: {
             tag: scRes.data.tag,
-            trophies: typeof scRes.data.trophies === 'number' ? scRes.data.trophies : null,
+            name: sanitizeChatText(scRes.data.name, 24) || scRes.data.name,
+            trophies: typeof scRes.data.trophies === 'number' ? scRes.data.trophies : 0,
             clanName: scRes.data.clan?.name || null,
-          };
-          if (isVerifiedOwner && scRes.data.name) {
-            accountName = sanitizeChatText(scRes.data.name, 24) || accountName;
-          }
+          },
+        })
+      );
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
+  }
+
+  // 1B) 6 HANELİ KOD DOĞRULAMA VE OTOMATİK OYUN İÇİ İSİMLİ KAYIT (/api/auth/register)
+  if (url.pathname === '/api/auth/register' && req.method === 'POST') {
+    if (isRateLimited(req, 'auth_register', 10, 60 * 1000)) {
+      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const email = String(parsed.email || '').trim().toLowerCase();
+      const password = String(parsed.password || '');
+      const recoveryAnswer = String(parsed.recoveryAnswer || '').trim().toLowerCase();
+      const optTag = normalizePlayerTag(parsed.tag);
+      const code = String(parsed.code || parsed.verificationCode || '').trim();
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'INVALID_EMAIL' }));
+      }
+      if (password.length < 6) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'PASSWORD_TOO_SHORT' }));
+      }
+      if (recoveryAnswer.length < 2) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'RECOVERY_REQUIRED' }));
+      }
+      if (!optTag) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'CR_TAG_REQUIRED' }));
+      }
+      if (!isValidPlayerTagFormat(optTag)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'INVALID_CR_TAG' }));
+      }
+      if (!/^\d{6}$/.test(code)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'OTP_INVALID_FORMAT' }));
+      }
+
+      const users = [...readStore('auth_users', USERS_FILE, [])];
+      if (findUserByEmail(users, email)) {
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'EMAIL_ALREADY_REGISTERED' }));
+      }
+      if (ADMIN_TAGS.includes(optTag) && !ADMIN_EMAILS.includes(email)) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'TAG_RESERVED' }));
+      }
+      if (findUserByTag(users, optTag)) {
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
+      }
+
+      const otpRecord = await getRegOtpRecord(email);
+      if (!otpRecord || !otpRecord.code) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'OTP_EXPIRED_OR_MISSING' }));
+      }
+      if (otpRecord.tag && normalizePlayerTag(otpRecord.tag) !== optTag) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'OTP_TAG_MISMATCH' }));
+      }
+      const prevAttempts = Number(otpRecord.attempts || 0);
+      if (prevAttempts >= OTP_MAX_ATTEMPTS) {
+        await deleteRegOtpRecord(email);
+        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'OTP_MAX_ATTEMPTS' }));
+      }
+      if (code !== String(otpRecord.code)) {
+        const nextAttempts = prevAttempts + 1;
+        if (nextAttempts >= OTP_MAX_ATTEMPTS) {
+          await deleteRegOtpRecord(email);
+          res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'OTP_MAX_ATTEMPTS' }));
         }
-      } catch (e) { logServerNonFatal('server', e); }
+        const elapsedSec = Math.floor((Date.now() - Number(otpRecord.sentAt || Date.now())) / 1000);
+        const remainingTtl = Math.max(30, OTP_TTL_SEC - elapsedSec);
+        await setRegOtpRecord(email, { ...otpRecord, attempts: nextAttempts }, remainingTtl);
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(
+          JSON.stringify({
+            error: 'OTP_INVALID',
+            remainingAttempts: OTP_MAX_ATTEMPTS - nextAttempts,
+          })
+        );
+      }
+
+      let scRes;
+      try {
+        scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey);
+      } catch (scErr) {
+        logServerNonFatal('register-sc', scErr);
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
+      }
+      if (scRes.status === 404) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'TAG_NOT_FOUND' }));
+      }
+      if (scRes.status !== 200 || !scRes.data?.tag || !scRes.data?.name) {
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
+      }
+
+      if (findUserByTag(users, scRes.data.tag)) {
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
+      }
+
+      const crMeta = {
+        tag: scRes.data.tag,
+        trophies: typeof scRes.data.trophies === 'number' ? scRes.data.trophies : 0,
+        clanName: scRes.data.clan?.name || null,
+      };
+      const accountName = sanitizeChatText(scRes.data.name, 24) || scRes.data.tag;
+
+      await deleteRegOtpRecord(email);
 
       const salt = crypto.randomBytes(16).toString('hex');
       const userId = 'u-' + crypto.randomBytes(8).toString('hex');
@@ -4790,6 +5159,7 @@ const server = http.createServer(async (req, res) => {
         ...crMeta,
         trackedTag: crMeta.tag,
         tagVerified,
+        emailVerified: true,
         createdAt: new Date().toISOString(),
       };
       users.push(newRecord);
@@ -4803,6 +5173,7 @@ const server = http.createServer(async (req, res) => {
         ...crMeta,
         trackedTag: crMeta.tag,
         tagVerified,
+        emailVerified: true,
         hasRecovery: true,
         hasEncryptedRecovery: Boolean(recoveryEncrypted),
         isPro: false,
@@ -5255,9 +5626,11 @@ const server = http.createServer(async (req, res) => {
       let optTag = String(parsed.tag || '').trim().toUpperCase().replace(/O/g, '0');
       let crMeta = { tag: null, trackedTag: null, tagVerified: false, trophies: null, clanName: null };
 
+      const users = [...readStore('auth_users', USERS_FILE, [])];
+
       if (optTag) {
         if (!optTag.startsWith('#')) optTag = `#${optTag}`;
-        if (!/^#[0-9A-Z]{3,14}$/.test(optTag)) {
+        if (!isValidPlayerTagFormat(optTag)) {
           res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
           return res.end(JSON.stringify({ error: 'INVALID_CR_TAG' }));
         }
@@ -5269,35 +5642,43 @@ const server = http.createServer(async (req, res) => {
           res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
           return res.end(JSON.stringify({ error: 'TAG_RESERVED' }));
         }
-        const scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey);
+        if (findUserByTag(users, optTag, authUser.userId)) {
+          res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
+        }
+        let scRes;
+        try {
+          scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey);
+        } catch (scErr) {
+          logServerNonFatal('link-tag-sc', scErr);
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
+        }
         if (scRes.status === 404) {
           res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
           return res.end(JSON.stringify({ error: 'TAG_NOT_FOUND' }));
         }
-        if (scRes.status === 200 && scRes.data?.tag) {
-          const cleanCrName = scRes.data.name
-            ? sanitizeChatText(scRes.data.name, 24)
-            : null;
-          crMeta = {
-            tag: scRes.data.tag,
-            trackedTag: scRes.data.tag,
-            tagVerified: isVerifiedOwner,
-            trophies: typeof scRes.data.trophies === 'number' ? scRes.data.trophies : null,
-            clanName: scRes.data.clan?.name || null,
-            ...(isVerifiedOwner && cleanCrName ? { username: cleanCrName, displayName: cleanCrName } : {}),
-          };
-        } else {
-          crMeta = {
-            tag: optTag,
-            trackedTag: optTag,
-            tagVerified: isVerifiedOwner,
-            trophies: null,
-            clanName: null,
-          };
+        if (scRes.status !== 200 || !scRes.data?.tag) {
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
         }
+        if (findUserByTag(users, scRes.data.tag, authUser.userId)) {
+          res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
+        }
+        const cleanCrName = scRes.data.name
+          ? sanitizeChatText(scRes.data.name, 24)
+          : null;
+        crMeta = {
+          tag: scRes.data.tag,
+          trackedTag: scRes.data.tag,
+          tagVerified: isVerifiedOwner,
+          trophies: typeof scRes.data.trophies === 'number' ? scRes.data.trophies : null,
+          clanName: scRes.data.clan?.name || null,
+          ...(cleanCrName ? { username: cleanCrName, displayName: cleanCrName } : {}),
+        };
       }
 
-      const users = [...readStore('auth_users', USERS_FILE, [])];
       const idx = users.findIndex((u) => u.userId === authUser.userId);
       if (idx >= 0) {
         users[idx] = { ...users[idx], ...crMeta };
