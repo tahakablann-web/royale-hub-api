@@ -4421,14 +4421,9 @@ const server = http.createServer(async (req, res) => {
     const shareCanonicalUrl = `https://royale-hub-api.onrender.com/share/news/${safeId}`;
     const playUrl = `https://play.google.com/store/apps/details?id=${encodeURIComponent(ANDROID_APP_PACKAGE)}`;
     const marketUrl = `market://details?id=${encodeURIComponent(ANDROID_APP_PACKAGE)}`;
-    const rawSourceCandidate = found
-      ? found.sourceUrl || found.url || found.link || found.articleUrl || ''
-      : '';
-    const articleFallbackUrl = /^https?:\/\//i.test(String(rawSourceCandidate).trim())
-      ? String(rawSourceCandidate).trim()
-      : playUrl;
-    const deepLink = `${APP_DEEP_LINK_SCHEME}://news/${safeId}`;
-    const androidIntentUrl = `intent://news/${safeId}#Intent;scheme=${encodeURIComponent(APP_DEEP_LINK_SCHEME)};package=${encodeURIComponent(ANDROID_APP_PACKAGE)};S.browser_fallback_url=${encodeURIComponent(articleFallbackUrl)};end`;
+    const articleFallbackUrl = playUrl;
+    const deepLink = `royalehub://news/${safeId}`;
+    const androidIntentUrl = `intent://news/${safeId}#Intent;scheme=royalehub;package=${encodeURIComponent(ANDROID_APP_PACKAGE)};S.browser_fallback_url=${encodeURIComponent(playUrl)};end`;
 
     const stickySub = useTr
       ? 'Ücretsiz İndir • Canlı Meta & Deste Analizi'
@@ -4786,28 +4781,15 @@ const server = http.createServer(async (req, res) => {
         return true;
       }
       if (ev && ev.preventDefault) ev.preventDefault();
-      var settled = false;
-      var onHide = function() {
-        if (document.hidden || document.visibilityState === 'hidden') {
-          settled = true;
-        }
-      };
-      document.addEventListener('visibilitychange', onHide, { once: true });
-      window.addEventListener('pagehide', function() { settled = true; }, { once: true });
       try {
-        window.location.href = androidIntentUrl || deepLink;
+        window.location.href = androidIntentUrl;
       } catch (e) {
         try {
-          window.location.href = deepLink;
+          window.location.href = playUrl;
         } catch (err) {
           void err;
         }
       }
-      setTimeout(function() {
-        if (!settled && document.visibilityState !== 'hidden') {
-          window.location.href = articleFallbackUrl;
-        }
-      }, 950);
       return false;
     }
   </script>
@@ -8558,7 +8540,7 @@ function normalizeServerNemesisCardName(rawName) {
 }
 
 function computePlayerNemesisSummary(recentBattles = []) {
-  const sample = Array.isArray(recentBattles) ? recentBattles.slice(0, 25) : [];
+  const sample = Array.isArray(recentBattles) ? recentBattles.slice(0, 10) : [];
   const stats = new Map();
   let lossCount = 0;
   let cheapCardsInLosses = 0;
@@ -8647,19 +8629,31 @@ function computePlayerNemesisSummary(recentBattles = []) {
     return { ...e, total, lossRate, threatScore };
   });
 
-  const strictThreats = computed
-    .filter((e) => e.total >= 3 && e.losses > e.wins)
-    .sort((a, b) => b.threatScore - a.threatScore || b.losses - a.losses)
-    .slice(0, 3);
+  const repeatedThreats = computed
+    .filter((e) => e.losses >= 2 && e.losses > e.wins)
+    .sort((a, b) => b.threatScore - a.threatScore || b.losses - a.losses || a.netTrophyDelta - b.netTrophyDelta);
+  const singleOrMajorityLosses = computed
+    .filter((e) => e.losses >= 1 && e.losses > e.wins && !repeatedThreats.includes(e))
+    .sort(
+      (a, b) =>
+        b.losses - a.losses ||
+        b.lossRate - a.lossRate ||
+        (b.isWinCon ? 1 : 0) - (a.isWinCon ? 1 : 0) ||
+        a.netTrophyDelta - b.netTrophyDelta ||
+        b.threatScore - a.threatScore
+    );
+  const combinedLossHeavy = [...repeatedThreats, ...singleOrMajorityLosses].slice(0, 3);
   const topThreats =
-    strictThreats.length > 0
-      ? strictThreats
+    combinedLossHeavy.length > 0
+      ? combinedLossHeavy
       : computed
-          .filter((e) => e.total >= 3 && e.losses >= 2)
+          .filter((e) => e.losses >= 1)
           .sort(
             (a, b) =>
               b.lossRate - a.lossRate ||
               b.losses - a.losses ||
+              (b.isWinCon ? 1 : 0) - (a.isWinCon ? 1 : 0) ||
+              a.netTrophyDelta - b.netTrophyDelta ||
               b.threatScore - a.threatScore
           )
           .slice(0, 3);
