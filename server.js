@@ -6757,13 +6757,26 @@ const server = http.createServer(async (req, res) => {
           stats.softGateEvents[act] = (Number(stats.softGateEvents[act]) || 0) + 1;
         }
       } else if (evType === 'crash') {
+        const createdAtIso = new Date().toISOString();
+        const fullStack = String(
+          parsed.stack || parsed.componentStack || parsed.stackSummary || ''
+        ).slice(0, 2000);
+        const tabName = String(parsed.tab || parsed.screen || '')
+          .trim()
+          .slice(0, 64);
         stats.crashes.unshift({
           id: 'cr-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
-          message: String(parsed.message || 'Unknown error').slice(0, 240),
-          stackSummary: String(parsed.stackSummary || '').slice(0, 500),
+          message: String(parsed.message || 'Unknown error').slice(0, 500),
+          stackSummary: String(parsed.stackSummary || fullStack).slice(0, 500),
+          stack: fullStack,
+          componentStack: String(
+            parsed.componentStack || parsed.stackSummary || ''
+          ).slice(0, 2000),
           platform: String(parsed.platform || 'unknown').slice(0, 32),
-          appVersion: String(parsed.appVersion || '1.0.5').slice(0, 32),
-          createdAt: new Date().toISOString(),
+          appVersion: String(parsed.appVersion || '1.0.9').slice(0, 32),
+          ...(tabName ? { tab: tabName, screen: tabName } : {}),
+          createdAt: createdAtIso,
+          timestamp: createdAtIso,
         });
         stats.crashes = stats.crashes.slice(0, 50);
       }
@@ -6788,7 +6801,29 @@ const server = http.createServer(async (req, res) => {
     }
     const rawStats = readStore('telemetry_stats', TELEMETRY_FILE, { tabViews: {}, crashes: [] });
     const tabViews = rawStats && typeof rawStats.tabViews === 'object' ? rawStats.tabViews : {};
-    const crashes = Array.isArray(rawStats?.crashes) ? rawStats.crashes.slice(0, 50) : [];
+    const crashes = (Array.isArray(rawStats?.crashes) ? rawStats.crashes : [])
+      .map((cr, idx) => {
+        if (!cr || typeof cr !== 'object') return null;
+        const createdAt = String(cr.createdAt || cr.timestamp || '');
+        const stackText = String(cr.stack || cr.componentStack || cr.stackSummary || '');
+        const tabName = String(cr.tab || cr.screen || '');
+        return {
+          ...cr,
+          id: String(cr.id || `cr-${idx}`),
+          message: String(cr.message || 'Unknown error'),
+          stack: stackText,
+          componentStack: String(cr.componentStack || cr.stackSummary || ''),
+          stackSummary: String(cr.stackSummary || stackText).slice(0, 500),
+          platform: String(cr.platform || 'unknown'),
+          appVersion: String(cr.appVersion || ''),
+          ...(tabName ? { tab: tabName, screen: tabName } : {}),
+          createdAt,
+          timestamp: String(cr.timestamp || createdAt),
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => (Date.parse(b.createdAt || 0) || 0) - (Date.parse(a.createdAt || 0) || 0))
+      .slice(0, 50);
     const totalTabViews = Object.values(tabViews).reduce((sum, v) => sum + (Number(v) || 0), 0);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(
@@ -6815,6 +6850,9 @@ const server = http.createServer(async (req, res) => {
     const nextStats = {
       tabViews: rawStats && typeof rawStats.tabViews === 'object' ? rawStats.tabViews : {},
       crashes: [],
+      ...(rawStats && typeof rawStats.softGateEvents === 'object'
+        ? { softGateEvents: rawStats.softGateEvents }
+        : {}),
     };
     writeStore('telemetry_stats', TELEMETRY_FILE, nextStats);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
