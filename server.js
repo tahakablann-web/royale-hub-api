@@ -8837,7 +8837,10 @@ function computePlayerFormTiltSummary(recentBattles = []) {
       recentLosses.push({
         id: b.id || `loss-${idx}`,
         battleIdx: idx,
-        opponentName: b.opponent || opp0.name || 'Opponent',
+        opponentName:
+          typeof b.opponent === 'string' && b.opponent
+            ? b.opponent
+            : opp0.name || 'Opponent',
         opponentTag: b.opponentTag || opp0.tag || '',
         myCrowns,
         oppCrowns,
