@@ -8259,12 +8259,18 @@ const server = http.createServer(async (req, res) => {
             );
           }
         }
-        const enrichedCached = cached.nemesisSummary
-          ? cached
-          : {
-              ...cached,
-              nemesisSummary: computePlayerNemesisSummary(cached.recentBattles),
-            };
+        const enrichedCached =
+          cached.nemesisSummary && cached.formTiltSummary
+            ? cached
+            : {
+                ...cached,
+                nemesisSummary:
+                  cached.nemesisSummary ||
+                  computePlayerNemesisSummary(cached.recentBattles),
+                formTiltSummary:
+                  cached.formTiltSummary ||
+                  computePlayerFormTiltSummary(cached.recentBattles),
+              };
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify(enrichedCached));
       }
@@ -8282,6 +8288,7 @@ const server = http.createServer(async (req, res) => {
         upcomingChests: [],
         recentBattles: recentBattlesList,
         nemesisSummary: computePlayerNemesisSummary(recentBattlesList),
+        formTiltSummary: computePlayerFormTiltSummary(recentBattlesList),
       };
 
       if (profileRes.status === 200 && (profileRes.data?.tag || profileRes.data?.name)) {
@@ -8539,6 +8546,46 @@ function normalizeServerNemesisCardName(rawName) {
     .trim();
 }
 
+const SERVER_CHAMPION_NAMES = new Set([
+  'archer queen',
+  'golden knight',
+  'skeleton king',
+  'mighty miner',
+  'monk',
+  'little prince',
+  'goblinstein',
+  'boss bandit',
+]);
+
+function resolveServerCardVariant(oc) {
+  if (!oc) return 'normal';
+  const evoLvl = Number(oc.evolutionLevel || 0);
+  if (oc.evo === true || (evoLvl & 1) !== 0) return 'evo';
+  const baseName = normalizeServerNemesisCardName(oc.nameEn || oc.name);
+  const rar = String(oc.rarity || '').trim().toLowerCase();
+  if (
+    oc.hero === true ||
+    (evoLvl & 2) !== 0 ||
+    rar === 'champion' ||
+    rar === 'şampiyon' ||
+    SERVER_CHAMPION_NAMES.has(baseName)
+  ) {
+    return 'hero';
+  }
+  return 'normal';
+}
+
+function resolveServerBattleCardDisplayLevel(c) {
+  if (!c) return null;
+  if (Number.isFinite(Number(c.displayLevel)) && Number(c.displayLevel) > 0) {
+    return Number(c.displayLevel);
+  }
+  const rawL = Number(c.level || 0);
+  if (rawL <= 0) return null;
+  const maxL = Number(c.maxLevel || 16);
+  return Math.max(1, rawL + (16 - maxL));
+}
+
 function computePlayerNemesisSummary(recentBattles = []) {
   const sample = Array.isArray(recentBattles) ? recentBattles.slice(0, 10) : [];
   const stats = new Map();
@@ -8598,6 +8645,7 @@ function computePlayerNemesisSummary(recentBattles = []) {
       const isWinCon = SERVER_NEMESIS_WIN_CON_NAMES.has(baseName);
       const isHeavy = SERVER_NEMESIS_HEAVY_THREAT_NAMES.has(baseName);
       if (!isWinCon && !isHeavy) return;
+      const occVariant = resolveServerCardVariant(oc);
 
       const cur = stats.get(baseName) || {
         id: oc.id || null,
@@ -8608,9 +8656,19 @@ function computePlayerNemesisSummary(recentBattles = []) {
         wins: 0,
         losses: 0,
         netTrophyDelta: 0,
+        lossEvoHits: 0,
+        lossHeroHits: 0,
+        anyEvoHits: 0,
+        anyHeroHits: 0,
       };
       if (isWin) cur.wins += 1;
-      if (isLoss) cur.losses += 1;
+      if (isLoss) {
+        cur.losses += 1;
+        if (occVariant === 'evo') cur.lossEvoHits += 1;
+        else if (occVariant === 'hero') cur.lossHeroHits += 1;
+      }
+      if (occVariant === 'evo') cur.anyEvoHits += 1;
+      else if (occVariant === 'hero') cur.anyHeroHits += 1;
       cur.netTrophyDelta += battleDelta;
       stats.set(baseName, cur);
     });
@@ -8626,7 +8684,24 @@ function computePlayerNemesisSummary(recentBattles = []) {
         (total >= 4 ? 1.15 : 1.0) *
         roleMult
     );
-    return { ...e, total, lossRate, threatScore };
+    const cardVariant =
+      e.lossEvoHits > 0
+        ? 'evo'
+        : e.lossHeroHits > 0
+        ? 'hero'
+        : e.anyEvoHits > 0
+        ? 'evo'
+        : e.anyHeroHits > 0
+        ? 'hero'
+        : 'normal';
+    return {
+      ...e,
+      total,
+      lossRate,
+      threatBarPct: Math.min(100, Math.max(0, lossRate)),
+      threatScore,
+      cardVariant,
+    };
   });
 
   const repeatedThreats = computed
@@ -8642,21 +8717,22 @@ function computePlayerNemesisSummary(recentBattles = []) {
         a.netTrophyDelta - b.netTrophyDelta ||
         b.threatScore - a.threatScore
     );
-  const combinedLossHeavy = [...repeatedThreats, ...singleOrMajorityLosses].slice(0, 3);
-  const topThreats =
-    combinedLossHeavy.length > 0
-      ? combinedLossHeavy
-      : computed
-          .filter((e) => e.losses >= 1)
-          .sort(
-            (a, b) =>
-              b.lossRate - a.lossRate ||
-              b.losses - a.losses ||
-              (b.isWinCon ? 1 : 0) - (a.isWinCon ? 1 : 0) ||
-              a.netTrophyDelta - b.netTrophyDelta ||
-              b.threatScore - a.threatScore
-          )
-          .slice(0, 3);
+  const otherLossThreats = computed
+    .filter(
+      (e) =>
+        e.losses >= 1 &&
+        !repeatedThreats.includes(e) &&
+        !singleOrMajorityLosses.includes(e)
+    )
+    .sort(
+      (a, b) =>
+        b.lossRate - a.lossRate ||
+        b.losses - a.losses ||
+        (b.isWinCon ? 1 : 0) - (a.isWinCon ? 1 : 0) ||
+        a.netTrophyDelta - b.netTrophyDelta ||
+        b.threatScore - a.threatScore
+    );
+  const topThreats = [...repeatedThreats, ...singleOrMajorityLosses, ...otherLossThreats].slice(0, 8);
 
   const cyclePressureDetected =
     lossCount >= 2 &&
@@ -8676,6 +8752,141 @@ function computePlayerNemesisSummary(recentBattles = []) {
   };
 }
 
+function computePlayerFormTiltSummary(recentBattles = []) {
+  const sample = Array.isArray(recentBattles) ? recentBattles.slice(0, 10) : [];
+  let wins = 0;
+  let losses = 0;
+  let draws = 0;
+  let netTrophyDelta = 0;
+  let currentLossStreak = 0;
+  let lossStreakBroken = false;
+  let closeLossCount = 0;
+  const overLeveledLosses = [];
+  const recentLosses = [];
+
+  sample.forEach((b, idx) => {
+    if (!b) return;
+    const team0 = b.team?.[0] || {};
+    const opp0 = b.opponent?.[0] || {};
+    const myCrowns = Number(b.myCrowns ?? team0.crowns ?? 0);
+    const oppCrowns = Number(b.oppCrowns ?? opp0.crowns ?? 0);
+    const outcome =
+      b.outcome ||
+      (myCrowns > oppCrowns ? 'win' : myCrowns < oppCrowns ? 'loss' : 'draw');
+    const rawDelta = Number(
+      b.numericTrophyChange ??
+        team0.trophyChange ??
+        (outcome === 'win' ? 30 : outcome === 'loss' ? -28 : 0)
+    );
+    const battleDelta = Number.isFinite(rawDelta) ? rawDelta : 0;
+    netTrophyDelta += battleDelta;
+
+    if (outcome === 'win') {
+      wins += 1;
+      lossStreakBroken = true;
+    } else if (outcome === 'loss') {
+      losses += 1;
+      if (!lossStreakBroken) currentLossStreak += 1;
+    } else {
+      draws += 1;
+      lossStreakBroken = true;
+    }
+
+    if (outcome === 'loss') {
+      if (oppCrowns - myCrowns === 1) closeLossCount += 1;
+      const myCardsRaw = Array.isArray(b.myCards)
+        ? b.myCards
+        : Array.isArray(team0.cards)
+        ? team0.cards
+        : [];
+      const oppCardsRaw = Array.isArray(b.opponentCards)
+        ? b.opponentCards
+        : Array.isArray(opp0.cards)
+        ? opp0.cards
+        : [];
+      const myLvls = myCardsRaw.map(resolveServerBattleCardDisplayLevel).filter((x) => x !== null);
+      const oppLvls = oppCardsRaw.map(resolveServerBattleCardDisplayLevel).filter((x) => x !== null);
+      const myAvg = myLvls.length ? myLvls.reduce((s, v) => s + v, 0) / myLvls.length : null;
+      const oppAvg = oppLvls.length ? oppLvls.reduce((s, v) => s + v, 0) / oppLvls.length : null;
+      const diff = myAvg !== null && oppAvg !== null ? oppAvg - myAvg : null;
+      if (diff !== null && Math.round(diff * 10) / 10 >= 0.8) {
+        overLeveledLosses.push(diff);
+      }
+
+      const oppCards = oppCardsRaw.map((c) => {
+        const evoLvl = Number(c?.evolutionLevel || 0);
+        const isEvo = c?.evo !== undefined ? Boolean(c.evo) : (evoLvl & 1) !== 0;
+        const isHeroSlot =
+          c?.hero !== undefined ? Boolean(c.hero) : !isEvo && (evoLvl & 2) !== 0;
+        const variant = resolveServerCardVariant(c);
+        return {
+          id: Number(c?.id || 0),
+          nameEn: c?.nameEn || c?.name || 'Card',
+          elixir: Number(c?.elixirCost ?? c?.elixir ?? 3),
+          rarity: c?.rarity || 'common',
+          displayLevel: resolveServerBattleCardDisplayLevel(c),
+          cardVariant: variant,
+          evo: isEvo,
+          hero: isHeroSlot,
+          iconUrls: c?.iconUrls || undefined,
+        };
+      });
+      const avgElixir = oppCards.length
+        ? (oppCards.reduce((s, c) => s + c.elixir, 0) / oppCards.length).toFixed(1)
+        : '3.5';
+      recentLosses.push({
+        id: b.id || `loss-${idx}`,
+        battleIdx: idx,
+        opponentName: b.opponent || opp0.name || 'Opponent',
+        opponentTag: b.opponentTag || opp0.tag || '',
+        myCrowns,
+        oppCrowns,
+        crowns: `${myCrowns} - ${oppCrowns}`,
+        numericTrophyChange: battleDelta,
+        trophyChange: battleDelta > 0 ? `+${battleDelta}` : `${battleDelta}`,
+        opponentAvgElixir: avgElixir,
+        myAvgLevel: myAvg !== null ? Number(myAvg.toFixed(1)) : null,
+        oppAvgLevel: oppAvg !== null ? Number(oppAvg.toFixed(1)) : null,
+        opponentCards: oppCards,
+      });
+    }
+  });
+
+  let tiltPct = 0;
+  if (losses === 0) tiltPct = 0;
+  else if (currentLossStreak >= 4) tiltPct = Math.min(100, Math.max(85, 65 + currentLossStreak * 7));
+  else if (currentLossStreak === 3) tiltPct = Math.min(92, Math.max(72, losses * 7 + 44));
+  else if (currentLossStreak === 2) tiltPct = Math.min(78, Math.max(52, losses * 7 + 22));
+  else if (currentLossStreak === 1) tiltPct = Math.min(60, losses * 7 + 6);
+  else tiltPct = Math.min(55, losses * 6);
+
+  const tiltZone =
+    tiltPct > 80 ? 'critical' : tiltPct > 60 ? 'high' : tiltPct > 30 ? 'medium' : 'low';
+
+  return {
+    wins,
+    losses,
+    draws,
+    netTrophyDelta,
+    currentLossStreak,
+    tiltPct,
+    tiltZone,
+    levelDiffDiag:
+      overLeveledLosses.length > 0 && losses > 0
+        ? {
+            totalLosses: losses,
+            overLeveledCount: overLeveledLosses.length,
+            avgLevelDiff: (
+              overLeveledLosses.reduce((s, d) => s + d, 0) / overLeveledLosses.length
+            ).toFixed(1),
+          }
+        : null,
+    closeCrownDiag: closeLossCount > 0 && losses > 0 ? { totalLosses: losses, closeLossCount } : null,
+    streakWarning: currentLossStreak >= 2 ? { streak: currentLossStreak } : null,
+    recentLosses,
+  };
+}
+
 module.exports = {
   buildFallbackArenaDecks,
   buildBilingualDeckTitle,
@@ -8690,5 +8901,7 @@ module.exports = {
   fetchFromSupercell,
   getOfficialLocations,
   computePlayerNemesisSummary,
+  computePlayerFormTiltSummary,
+  resolveServerCardVariant,
   SUPERCELL_API_KEY,
 };
