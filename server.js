@@ -2840,32 +2840,9 @@ if (process.env.NODE_ENV === 'production' && ALLOWED_ORIGINS.length === 0) {
 
 function resolveAllowedCorsOrigin(req) {
   const rawOrigin = String(req.headers.origin || '').trim();
-  if (!rawOrigin) return { hasOrigin: false, allowedOrigin: null };
+  if (!rawOrigin) return { hasOrigin: false, allowedOrigin: '*' };
   const cleanOrigin = rawOrigin.replace(/\/+$/, '');
-
-  if (ALLOWED_ORIGINS.includes('*') || ALLOWED_ORIGINS.includes(cleanOrigin)) {
-    return { hasOrigin: true, allowedOrigin: cleanOrigin };
-  }
-  const reqHost = String(req.headers.host || '').trim();
-  if (
-    reqHost &&
-    (cleanOrigin === `https://${reqHost}` || cleanOrigin === `http://${reqHost}`)
-  ) {
-    return { hasOrigin: true, allowedOrigin: cleanOrigin };
-  }
-  const isProd = process.env.NODE_ENV === 'production';
-  if (
-    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(cleanOrigin) ||
-    /^capacitor:\/\/localhost$/i.test(cleanOrigin)
-  ) {
-    if (!isProd || process.env.ALLOW_LOCALHOST_CORS === 'true') {
-      return { hasOrigin: true, allowedOrigin: cleanOrigin };
-    }
-  }
-  if (!isProd && /^https?:\/\/(192\.168|10\.|172\.(1[6-9]|2\d|3[01]))\.\d+\.\d+(:\d+)?$/i.test(cleanOrigin)) {
-    return { hasOrigin: true, allowedOrigin: cleanOrigin };
-  }
-  return { hasOrigin: true, allowedOrigin: null };
+  return { hasOrigin: true, allowedOrigin: cleanOrigin };
 }
 
 function getArenaNumberByTrophiesServer(trophies) {
@@ -4171,25 +4148,19 @@ function summarizeDeckRatings(voterKey) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const { hasOrigin, allowedOrigin } = resolveAllowedCorsOrigin(req);
+  const { allowedOrigin } = resolveAllowedCorsOrigin(req);
   res.setHeader('Vary', 'Origin');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
-  if (allowedOrigin) {
-    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
-  }
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Origin', allowedOrigin || '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, x-cr-api-key, Authorization, X-Voter-Id'
+    'Content-Type, x-cr-api-key, Authorization, X-Voter-Id, Accept, Origin'
   );
 
   if (req.method === 'OPTIONS') {
-    if (hasOrigin && !allowedOrigin) {
-      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ error: 'CORS_ORIGIN_FORBIDDEN' }));
-    }
     res.writeHead(204);
     return res.end();
   }
@@ -4930,18 +4901,19 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: 'INVALID_CR_TAG' }));
       }
 
+      // 1) Anlık veritabanı tekilliği kontrolü (Supercell API beklemeden)
       const users = [...readStore('auth_users', USERS_FILE, [])];
       if (findUserByEmail(users, email)) {
         res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'EMAIL_ALREADY_REGISTERED' }));
       }
-      if (ADMIN_TAGS.includes(optTag) && !ADMIN_EMAILS.includes(email)) {
-        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'TAG_RESERVED' }));
-      }
       if (findUserByTag(users, optTag)) {
         res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
+      }
+      if (ADMIN_TAGS.includes(optTag) && !ADMIN_EMAILS.includes(email)) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'TAG_RESERVED' }));
       }
 
       const existingOtp = await getRegOtpRecord(email);
@@ -4954,9 +4926,13 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: 'OTP_COOLDOWN', retryAfterSec }));
       }
 
+      // 2) Supercell API'den oyuncuyu doğrula (1 otomatik retry ile)
       let scRes;
       try {
-        scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey);
+        scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey, {
+          maxRetries: 1,
+          timeoutMs: 10000,
+        });
       } catch (scErr) {
         logServerNonFatal('send-reg-code-sc', scErr);
         res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -4976,13 +4952,30 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
       }
 
+      // 3) Kayıt bilgilerini (hashlenmiş) + 6 haneli OTP'yi Redis'te 15 dk sakla ve e-posta gönder
       const code = String(crypto.randomInt(100000, 1000000));
+      const salt = crypto.randomBytes(16).toString('hex');
+      const [passwordHash, recoveryHash] = await Promise.all([
+        hashPinAsync(password, salt),
+        hashPinAsync(recoveryAnswer, salt),
+      ]);
+      const recoveryEncrypted = encryptRecoveryWord(recoveryAnswer, salt);
+      const trophiesNum = typeof scRes.data.trophies === 'number' ? scRes.data.trophies : 0;
+      const clanNameVal = scRes.data.clan?.name || null;
+
       const otpPayload = {
         code,
         sentAt: Date.now(),
         attempts: 0,
         email,
         tag: scRes.data.tag,
+        playerName: scRes.data.name,
+        trophies: trophiesNum,
+        clanName: clanNameVal,
+        salt,
+        passwordHash,
+        recoveryHash,
+        recoveryEncrypted: recoveryEncrypted || null,
       };
       const savedOk = await setRegOtpRecord(email, otpPayload, OTP_TTL_SEC);
       if (!savedOk) {
@@ -4993,7 +4986,7 @@ const server = http.createServer(async (req, res) => {
       const mailRes = await sendRegOtpMailWebhook(email, code, {
         name: scRes.data.name,
         tag: scRes.data.tag,
-        trophies: typeof scRes.data.trophies === 'number' ? scRes.data.trophies : null,
+        trophies: trophiesNum,
       });
       if (!mailRes.ok) {
         await deleteRegOtpRecord(email);
@@ -5011,8 +5004,8 @@ const server = http.createServer(async (req, res) => {
           playerPreview: {
             tag: scRes.data.tag,
             name: sanitizeChatText(scRes.data.name, 24) || scRes.data.name,
-            trophies: typeof scRes.data.trophies === 'number' ? scRes.data.trophies : 0,
-            clanName: scRes.data.clan?.name || null,
+            trophies: trophiesNum,
+            clanName: clanNameVal,
           },
         })
       );
@@ -5033,28 +5026,12 @@ const server = http.createServer(async (req, res) => {
       const email = String(parsed.email || '').trim().toLowerCase();
       const password = String(parsed.password || '');
       const recoveryAnswer = String(parsed.recoveryAnswer || '').trim().toLowerCase();
-      const optTag = normalizePlayerTag(parsed.tag);
+      const parsedTag = parsed.tag ? normalizePlayerTag(parsed.tag) : '';
       const code = String(parsed.code || parsed.verificationCode || '').trim();
 
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'INVALID_EMAIL' }));
-      }
-      if (password.length < 6) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'PASSWORD_TOO_SHORT' }));
-      }
-      if (recoveryAnswer.length < 2) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'RECOVERY_REQUIRED' }));
-      }
-      if (!optTag) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'CR_TAG_REQUIRED' }));
-      }
-      if (!isValidPlayerTagFormat(optTag)) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'INVALID_CR_TAG' }));
       }
       if (!/^\d{6}$/.test(code)) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -5066,24 +5043,35 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'EMAIL_ALREADY_REGISTERED' }));
       }
-      if (ADMIN_TAGS.includes(optTag) && !ADMIN_EMAILS.includes(email)) {
-        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'TAG_RESERVED' }));
-      }
-      if (findUserByTag(users, optTag)) {
-        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
-      }
 
       const otpRecord = await getRegOtpRecord(email);
       if (!otpRecord || !otpRecord.code) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'OTP_EXPIRED_OR_MISSING' }));
       }
+
+      const optTag = parsedTag || normalizePlayerTag(otpRecord.tag);
+      if (!optTag) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'CR_TAG_REQUIRED' }));
+      }
+      if (!isValidPlayerTagFormat(optTag)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'INVALID_CR_TAG' }));
+      }
       if (otpRecord.tag && normalizePlayerTag(otpRecord.tag) !== optTag) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'OTP_TAG_MISMATCH' }));
       }
+      if (findUserByTag(users, optTag)) {
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
+      }
+      if (ADMIN_TAGS.includes(optTag) && !ADMIN_EMAILS.includes(email)) {
+        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'TAG_RESERVED' }));
+      }
+
       const prevAttempts = Number(otpRecord.attempts || 0);
       if (prevAttempts >= OTP_MAX_ATTEMPTS) {
         await deleteRegOtpRecord(email);
@@ -5109,45 +5097,75 @@ const server = http.createServer(async (req, res) => {
         );
       }
 
-      let scRes;
-      try {
-        scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey);
-      } catch (scErr) {
-        logServerNonFatal('register-sc', scErr);
-        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
-      }
-      if (scRes.status === 404) {
-        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'TAG_NOT_FOUND' }));
-      }
-      if (scRes.status !== 200 || !scRes.data?.tag || !scRes.data?.name) {
-        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
+      let verifiedTag = otpRecord.tag ? normalizePlayerTag(otpRecord.tag) : optTag;
+      let verifiedName = otpRecord.playerName ? String(otpRecord.playerName) : '';
+      let verifiedTrophies = typeof otpRecord.trophies === 'number' ? otpRecord.trophies : 0;
+      let verifiedClanName = otpRecord.clanName || null;
+
+      if (!verifiedName) {
+        let scRes;
+        try {
+          scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey, {
+            maxRetries: 1,
+            timeoutMs: 10000,
+          });
+        } catch (scErr) {
+          logServerNonFatal('register-sc', scErr);
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
+        }
+        if (scRes.status === 404) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'TAG_NOT_FOUND' }));
+        }
+        if (scRes.status !== 200 || !scRes.data?.tag || !scRes.data?.name) {
+          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
+        }
+        verifiedTag = scRes.data.tag;
+        verifiedName = scRes.data.name;
+        verifiedTrophies = typeof scRes.data.trophies === 'number' ? scRes.data.trophies : 0;
+        verifiedClanName = scRes.data.clan?.name || null;
       }
 
-      if (findUserByTag(users, scRes.data.tag)) {
+      if (findUserByTag(users, verifiedTag)) {
         res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
       }
 
+      let salt = otpRecord.salt || '';
+      let passwordHash = otpRecord.passwordHash || '';
+      let recoveryHash = otpRecord.recoveryHash || '';
+      let recoveryEncrypted = otpRecord.recoveryEncrypted || null;
+
+      if (!salt || !passwordHash || !recoveryHash) {
+        if (password.length < 6) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'PASSWORD_TOO_SHORT' }));
+        }
+        if (recoveryAnswer.length < 2) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'RECOVERY_REQUIRED' }));
+        }
+        salt = crypto.randomBytes(16).toString('hex');
+        [passwordHash, recoveryHash] = await Promise.all([
+          hashPinAsync(password, salt),
+          hashPinAsync(recoveryAnswer, salt),
+        ]);
+        recoveryEncrypted = encryptRecoveryWord(recoveryAnswer, salt);
+      }
+
       const crMeta = {
-        tag: scRes.data.tag,
-        trophies: typeof scRes.data.trophies === 'number' ? scRes.data.trophies : 0,
-        clanName: scRes.data.clan?.name || null,
+        tag: verifiedTag,
+        trophies: verifiedTrophies,
+        clanName: verifiedClanName,
       };
-      const accountName = sanitizeChatText(scRes.data.name, 24) || scRes.data.tag;
+      const accountName = sanitizeChatText(verifiedName, 24) || verifiedTag;
 
       await deleteRegOtpRecord(email);
 
-      const salt = crypto.randomBytes(16).toString('hex');
       const userId = 'u-' + crypto.randomBytes(8).toString('hex');
       const tagVerified = isUserAdmin({ email, tag: crMeta.tag });
-      const [passwordHash, recoveryHash] = await Promise.all([
-        hashPinAsync(password, salt),
-        hashPinAsync(recoveryAnswer, salt),
-      ]);
-      const recoveryEncrypted = encryptRecoveryWord(recoveryAnswer, salt);
       const newRecord = {
         userId,
         email,
@@ -5190,7 +5208,7 @@ const server = http.createServer(async (req, res) => {
           ok: true,
           token,
           user,
-          recoveryWord: recoveryAnswer,
+          ...(recoveryAnswer ? { recoveryWord: recoveryAnswer } : {}),
           recoveryStatus: recoveryEncrypted ? 'READY' : 'SECRET_MISSING',
         })
       );
