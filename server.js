@@ -61,6 +61,8 @@ if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 const PREFS_FILE = path.join(DATA_DIR, 'user-prefs.json');
 const SUPPORT_FILE = path.join(DATA_DIR, 'support-messages.json');
 const PRIVACY_FILE = path.join(__dirname, 'privacy-policy.html');
+const LOGO_FILE = path.join(__dirname, 'public', 'logo.png');
+const LOGO_FALLBACK_FILE = path.join(__dirname, 'assets', 'icon.png');
 const USERS_FILE = path.join(DATA_DIR, 'auth-users.json');
 const SESSIONS_FILE = path.join(DATA_DIR, 'auth-sessions.json');
 const GLOBAL_CHAT_FILE = path.join(DATA_DIR, 'global-chat.json');
@@ -205,6 +207,7 @@ function buildOtpEmailHtml({
 <head><meta charset="UTF-8" /></head>
 <body style="margin:0;padding:24px;background:#0B0F19;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#E2E8F0;">
   <div style="max-width:480px;margin:0 auto;background:#131B2E;border:1px solid rgba(255,184,0,0.35);border-radius:16px;padding:28px;text-align:center;">
+    <img src="https://royale-hub-api.onrender.com/logo.png" alt="Royale HUB" width="72" height="72" style="display:block;margin:0 auto 14px auto;border-radius:16px;border:2px solid #f59e0b;" />
     <div style="font-size:22px;font-weight:900;color:#FFB800;letter-spacing:0.6px;margin-bottom:6px;">ROYALE HUB</div>
     <div style="font-size:13px;color:#94A3B8;margin-bottom:20px;">${subtitle}</div>
     <div style="background:#0B1120;border:1px dashed rgba(255,184,0,0.55);border-radius:12px;padding:18px 12px;margin:0 auto 18px;">
@@ -4222,6 +4225,30 @@ const server = http.createServer(async (req, res) => {
 
   const url = new URL(req.url, `http://localhost:${PORT}`);
   const customKey = SUPERCELL_API_KEY;
+
+  // RESMİ ROYALE HUB LOGOSU (/logo.png)
+  if ((url.pathname === '/logo.png' || url.pathname === '/public/logo.png') && (req.method === 'GET' || req.method === 'HEAD')) {
+    try {
+      const targetLogoPath = fs.existsSync(LOGO_FILE)
+        ? LOGO_FILE
+        : fs.existsSync(LOGO_FALLBACK_FILE)
+        ? LOGO_FALLBACK_FILE
+        : null;
+      if (targetLogoPath) {
+        const logoBuf = fs.readFileSync(targetLogoPath);
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Content-Length': logoBuf.length,
+          'Cache-Control': 'public, max-age=86400',
+        });
+        return res.end(req.method === 'HEAD' ? undefined : logoBuf);
+      }
+    } catch (e) {
+      logServerNonFatal('server-logo', e);
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Logo not found');
+  }
 
   // ADMOB APP-ADS.TXT DOĞRULAMA DOSYASI (/app-ads.txt)
   if (url.pathname === '/app-ads.txt' && req.method === 'GET') {
