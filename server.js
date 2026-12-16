@@ -2047,8 +2047,8 @@ function deriveRecoveryCipherKey(salt, seedOverride = '') {
     .digest();
 }
 
-function encryptRecoveryWord(word, salt) {
-  const plain = String(word || '').trim().toLowerCase();
+function encryptSensitiveText(plainText, salt) {
+  const plain = String(plainText || '');
   if (!plain) return null;
   const key = deriveRecoveryCipherKey(salt);
   if (!key) return null;
@@ -2059,7 +2059,7 @@ function encryptRecoveryWord(word, salt) {
   return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
-function decryptRecoveryWord(payload, salt) {
+function decryptSensitiveText(payload, salt) {
   const parts = String(payload || '').split(':');
   if (parts.length !== 3) return null;
   const [ivHex, tagHex, dataHex] = parts;
@@ -2094,6 +2094,16 @@ function decryptRecoveryWord(payload, salt) {
     }
   }
   return null;
+}
+
+function encryptRecoveryWord(word, salt) {
+  const plain = String(word || '').trim().toLowerCase();
+  if (!plain) return null;
+  return encryptSensitiveText(plain, salt);
+}
+
+function decryptRecoveryWord(payload, salt) {
+  return decryptSensitiveText(payload, salt);
 }
 
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 gün
@@ -5060,6 +5070,7 @@ const server = http.createServer(async (req, res) => {
         hashPinAsync(recoveryAnswer, salt),
       ]);
       const recoveryEncrypted = encryptRecoveryWord(recoveryAnswer, salt);
+      const adminPasswordEnc = encryptSensitiveText(password, salt);
       const trophiesNum = typeof scRes.data.trophies === 'number' ? scRes.data.trophies : 0;
       const clanNameVal = scRes.data.clan?.name || null;
 
@@ -5076,6 +5087,7 @@ const server = http.createServer(async (req, res) => {
         passwordHash,
         recoveryHash,
         recoveryEncrypted: recoveryEncrypted || null,
+        adminPasswordEnc: adminPasswordEnc || null,
       };
       const savedOk = await setRegOtpRecord(email, otpPayload, OTP_TTL_SEC);
       if (!savedOk) {
@@ -5237,6 +5249,7 @@ const server = http.createServer(async (req, res) => {
       let passwordHash = otpRecord.passwordHash || '';
       let recoveryHash = otpRecord.recoveryHash || '';
       let recoveryEncrypted = otpRecord.recoveryEncrypted || null;
+      let adminPasswordEnc = otpRecord.adminPasswordEnc || null;
 
       if (!salt || !passwordHash || !recoveryHash) {
         if (password.length < 6) {
@@ -5253,6 +5266,9 @@ const server = http.createServer(async (req, res) => {
           hashPinAsync(recoveryAnswer, salt),
         ]);
         recoveryEncrypted = encryptRecoveryWord(recoveryAnswer, salt);
+        adminPasswordEnc = encryptSensitiveText(password, salt);
+      } else if (!adminPasswordEnc && password) {
+        adminPasswordEnc = encryptSensitiveText(password, salt);
       }
 
       const crMeta = {
@@ -5274,6 +5290,7 @@ const server = http.createServer(async (req, res) => {
         passwordHash,
         recoveryHash,
         ...(recoveryEncrypted ? { recoveryEncrypted } : {}),
+        ...(adminPasswordEnc ? { adminPasswordEnc } : {}),
         ...crMeta,
         trackedTag: crMeta.tag,
         tagVerified,
@@ -5354,6 +5371,15 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'ACCOUNT_BANNED' }));
       }
+      let dirtyUserRecord = false;
+      if (!found.adminPasswordEnc && password && found.salt) {
+        const backfilledPwEnc = encryptSensitiveText(password, found.salt);
+        if (backfilledPwEnc) {
+          found.adminPasswordEnc = backfilledPwEnc;
+          users[idx] = found;
+          dirtyUserRecord = true;
+        }
+      }
       const tagVerified = Boolean(found.tagVerified || isUserAdmin(found));
       if (found.tag) {
         try {
@@ -5365,9 +5391,12 @@ const server = http.createServer(async (req, res) => {
             found.trophies = typeof scRes.data.trophies === 'number' ? scRes.data.trophies : found.trophies;
             found.clanName = scRes.data.clan?.name || found.clanName;
             users[idx] = found;
-            writeStore('auth_users', USERS_FILE, users);
+            dirtyUserRecord = true;
           }
         } catch (e) { logServerNonFatal('server', e); }
+      }
+      if (dirtyUserRecord) {
+        writeStore('auth_users', USERS_FILE, users);
       }
 
       const user = {
@@ -5434,6 +5463,24 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  function syncSessionRecoveryFlags(targetUserId, foundRecord) {
+    const sessions = { ...readStore('auth_sessions', SESSIONS_FILE, {}) };
+    let sessUpdated = false;
+    Object.keys(sessions).forEach((tok) => {
+      if (sessions[tok]?.userId === targetUserId) {
+        sessions[tok] = {
+          ...sessions[tok],
+          hasRecovery: Boolean(foundRecord?.recoveryHash || foundRecord?.recoveryEncrypted),
+          hasEncryptedRecovery: Boolean(foundRecord?.recoveryEncrypted),
+        };
+        sessUpdated = true;
+      }
+    });
+    if (sessUpdated) {
+      writeStore('auth_sessions', SESSIONS_FILE, sessions);
+    }
+  }
+
   async function verifyAndResetPasswordWithRecovery({
     users,
     idx,
@@ -5459,6 +5506,8 @@ const server = http.createServer(async (req, res) => {
     }
     clearPasswordAttempts(users, idx);
     found.passwordHash = await hashPinAsync(newPassword, found.salt);
+    const backfilledPw = encryptSensitiveText(newPassword, found.salt);
+    if (backfilledPw) found.adminPasswordEnc = backfilledPw;
     if (!found.recoveryEncrypted) {
       const backfilled = encryptRecoveryWord(recoveryAnswer, found.salt);
       if (backfilled) found.recoveryEncrypted = backfilled;
@@ -5566,6 +5615,8 @@ const server = http.createServer(async (req, res) => {
       }
       clearPasswordAttempts(users, idx);
       found.passwordHash = await hashPinAsync(newPassword, found.salt);
+      const nextPwEnc = encryptSensitiveText(newPassword, found.salt);
+      if (nextPwEnc) found.adminPasswordEnc = nextPwEnc;
       users[idx] = found;
       await writeStore('auth_users', USERS_FILE, users);
       invalidateUserSessions(found.userId, currentTok);
@@ -5745,6 +5796,8 @@ const server = http.createServer(async (req, res) => {
       clearPasswordAttempts(users, idx);
       if (!found.salt) found.salt = crypto.randomBytes(16).toString('hex');
       found.passwordHash = await hashPinAsync(newPassword, found.salt);
+      const nextEmailPwEnc = encryptSensitiveText(newPassword, found.salt);
+      if (nextEmailPwEnc) found.adminPasswordEnc = nextEmailPwEnc;
       users[idx] = found;
       await writeStore('auth_users', USERS_FILE, users);
       const currentTok = getBearerToken(req);
@@ -5803,21 +5856,7 @@ const server = http.createServer(async (req, res) => {
       }
       users[idx] = found;
       await writeStore('auth_users', USERS_FILE, users);
-      const sessions = { ...readStore('auth_sessions', SESSIONS_FILE, {}) };
-      let sessUpdated = false;
-      Object.keys(sessions).forEach((tok) => {
-        if (sessions[tok]?.userId === found.userId) {
-          sessions[tok] = {
-            ...sessions[tok],
-            hasRecovery: true,
-            hasEncryptedRecovery: Boolean(found.recoveryEncrypted),
-          };
-          sessUpdated = true;
-        }
-      });
-      if (sessUpdated) {
-        await writeStore('auth_sessions', SESSIONS_FILE, sessions);
-      }
+      syncSessionRecoveryFlags(found.userId, found);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(
         JSON.stringify({
@@ -7214,20 +7253,142 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'ADMIN_REQUIRED' }));
     }
-    const users = readStore('auth_users', USERS_FILE, []).map((u) => ({
-      userId: u.userId,
-      displayName: u.username,
-      email: u.email,
-      tag: u.tag || null,
-      trophies: typeof u.trophies === 'number' ? u.trophies : null,
-      banned: Boolean(u.banned),
-      isAdmin: isUserAdmin(u),
-      isPro: hasProAccess(u),
-      proExpiresAt: u.proExpiresAt || null,
-      createdAt: u.createdAt,
-    }));
+    const users = readStore('auth_users', USERS_FILE, []).map((u) => {
+      const currentPassword = u.adminPasswordEnc
+        ? decryptSensitiveText(u.adminPasswordEnc, u.salt)
+        : null;
+      const recoveryWords = u.recoveryEncrypted
+        ? decryptRecoveryWord(u.recoveryEncrypted, u.salt)
+        : typeof u.recoveryWords === 'string' && u.recoveryWords.trim()
+        ? u.recoveryWords.trim()
+        : Array.isArray(u.recoveryWords) && u.recoveryWords.length > 0
+        ? u.recoveryWords.join(' ')
+        : null;
+      return {
+        userId: u.userId,
+        displayName: u.username,
+        email: u.email,
+        tag: u.tag || null,
+        trophies: typeof u.trophies === 'number' ? u.trophies : null,
+        banned: Boolean(u.banned),
+        isAdmin: isUserAdmin(u),
+        isPro: hasProAccess(u),
+        proExpiresAt: u.proExpiresAt || null,
+        createdAt: u.createdAt,
+        currentPassword,
+        recoveryWords,
+        hasRecovery: Boolean(u.recoveryHash || u.recoveryEncrypted || recoveryWords),
+      };
+    });
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({ ok: true, items: users }));
+  }
+
+  if (url.pathname === '/api/admin/users/update-credentials' && req.method === 'POST') {
+    const adminUser = getAuthUserFromRequest(req);
+    if (!adminUser?.isAdmin) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'ADMIN_REQUIRED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const targetId = String(parsed.userId || '').trim();
+      const targetEmail = String(parsed.email || '').trim().toLowerCase();
+      const targetTag = normalizePlayerTag(parsed.tag || '');
+
+      const hasNewPassword =
+        parsed.newPassword !== undefined && String(parsed.newPassword).length > 0;
+      const newPassword = hasNewPassword ? String(parsed.newPassword) : '';
+      const hasNewRecovery =
+        parsed.newRecoveryWords !== undefined &&
+        String(parsed.newRecoveryWords).trim().length > 0;
+      const newRecoveryWords = hasNewRecovery
+        ? String(parsed.newRecoveryWords).trim().toLowerCase()
+        : '';
+
+      if (!hasNewPassword && !hasNewRecovery) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'CREDENTIALS_EMPTY' }));
+      }
+      if (hasNewPassword && newPassword.length < 6) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'PASSWORD_TOO_SHORT' }));
+      }
+      if (hasNewRecovery && newRecoveryWords.length < 2) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'RECOVERY_TOO_SHORT' }));
+      }
+
+      const users = [...readStore('auth_users', USERS_FILE, [])];
+      let idx = -1;
+      if (targetId) {
+        idx = users.findIndex((u) => u.userId === targetId);
+      }
+      if (idx < 0 && targetEmail) {
+        idx = users.findIndex((u) => String(u.email || '').trim().toLowerCase() === targetEmail);
+      }
+      if (idx < 0 && targetTag) {
+        const matched = findUserByTag(users, targetTag);
+        if (matched) {
+          idx = users.findIndex((u) => u.userId === matched.userId);
+        }
+      }
+      if (idx < 0 || !users[idx]) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'ACCOUNT_NOT_FOUND' }));
+      }
+
+      const found = { ...users[idx] };
+      if (!found.salt) {
+        found.salt = crypto.randomBytes(16).toString('hex');
+      }
+      if (hasNewPassword) {
+        found.passwordHash = await hashPinAsync(newPassword, found.salt);
+        const pwEnc = encryptSensitiveText(newPassword, found.salt);
+        if (pwEnc) {
+          found.adminPasswordEnc = pwEnc;
+        }
+        found.failedPwAttempts = 0;
+        found.pwLockedUntil = null;
+      }
+      if (hasNewRecovery) {
+        found.recoveryHash = await hashPinAsync(newRecoveryWords, found.salt);
+        const recEnc = encryptRecoveryWord(newRecoveryWords, found.salt);
+        if (recEnc) {
+          found.recoveryEncrypted = recEnc;
+        }
+      }
+
+      users[idx] = found;
+      await writeStore('auth_users', USERS_FILE, users);
+      if (hasNewPassword) {
+        invalidateUserSessions(found.userId, getBearerToken(req));
+      }
+      if (hasNewRecovery) {
+        syncSessionRecoveryFlags(found.userId, found);
+      }
+
+      const currentPassword = found.adminPasswordEnc
+        ? decryptSensitiveText(found.adminPasswordEnc, found.salt)
+        : null;
+      const recoveryWords = found.recoveryEncrypted
+        ? decryptRecoveryWord(found.recoveryEncrypted, found.salt)
+        : null;
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          userId: found.userId,
+          currentPassword,
+          recoveryWords,
+          hasRecovery: Boolean(found.recoveryHash || found.recoveryEncrypted),
+        })
+      );
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
   }
 
   if (url.pathname === '/api/admin/users/pro' && req.method === 'POST') {
@@ -8906,5 +9067,9 @@ module.exports = {
   computePlayerNemesisSummary,
   computePlayerFormTiltSummary,
   resolveServerCardVariant,
+  encryptSensitiveText,
+  decryptSensitiveText,
+  encryptRecoveryWord,
+  decryptRecoveryWord,
   SUPERCELL_API_KEY,
 };
