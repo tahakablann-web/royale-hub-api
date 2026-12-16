@@ -672,6 +672,13 @@ function readJsonFile(filePath, fallback) {
   return fallback;
 }
 
+const APP_JSON_CONFIG = readJsonFile(path.join(__dirname, 'app.json'), {});
+const ANDROID_APP_PACKAGE =
+  String(APP_JSON_CONFIG?.expo?.android?.package || 'com.royalehub.decksstats').trim() ||
+  'com.royalehub.decksstats';
+const APP_DEEP_LINK_SCHEME =
+  String(APP_JSON_CONFIG?.expo?.scheme || 'royalehub').trim() || 'royalehub';
+
 function writeJsonFile(filePath, data) {
   try {
     fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
@@ -4412,8 +4419,16 @@ const server = http.createServer(async (req, res) => {
     const ogDesc = buildCleanOgDescription(itemSummary, itemBody, itemTitle, useTr);
     const safeId = encodeURIComponent(newsId || '');
     const shareCanonicalUrl = `https://royale-hub-api.onrender.com/share/news/${safeId}`;
-    const deepLink = `royalehub://news/${safeId}`;
-    const playUrl = 'https://play.google.com/store/apps/details?id=com.royalehub.decksstats';
+    const playUrl = `https://play.google.com/store/apps/details?id=${encodeURIComponent(ANDROID_APP_PACKAGE)}`;
+    const marketUrl = `market://details?id=${encodeURIComponent(ANDROID_APP_PACKAGE)}`;
+    const rawSourceCandidate = found
+      ? found.sourceUrl || found.url || found.link || found.articleUrl || ''
+      : '';
+    const articleFallbackUrl = /^https?:\/\//i.test(String(rawSourceCandidate).trim())
+      ? String(rawSourceCandidate).trim()
+      : playUrl;
+    const deepLink = `${APP_DEEP_LINK_SCHEME}://news/${safeId}`;
+    const androidIntentUrl = `intent://news/${safeId}#Intent;scheme=${encodeURIComponent(APP_DEEP_LINK_SCHEME)};package=${encodeURIComponent(ANDROID_APP_PACKAGE)};S.browser_fallback_url=${encodeURIComponent(articleFallbackUrl)};end`;
 
     const stickySub = useTr
       ? 'Ücretsiz İndir • Canlı Meta & Deste Analizi'
@@ -4525,19 +4540,6 @@ const server = http.createServer(async (req, res) => {
       gap: 10px;
     }
     .sticky-brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
-    .logo-badge {
-      width: 38px;
-      height: 38px;
-      border-radius: 10px;
-      background: linear-gradient(135deg, #1E293B, #0F172A);
-      border: 1.5px solid #FFB800;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 19px;
-      flex-shrink: 0;
-      box-shadow: 0 4px 12px rgba(255, 184, 0, 0.22);
-    }
     .brand-meta { min-width: 0; }
     .brand-name { font-size: 14px; font-weight: 900; color: #FFFFFF; letter-spacing: 0.4px; }
     .brand-name span { color: #FFB800; }
@@ -4693,13 +4695,13 @@ const server = http.createServer(async (req, res) => {
   <div class="sticky-bar">
     <div class="sticky-inner">
       <div class="sticky-brand">
-        <div class="logo-badge">👑</div>
+        <img src="https://royale-hub-api.onrender.com/logo.png" alt="Royale HUB" width="36" height="36" style="border-radius:10px;border:1.5px solid #f59e0b;object-fit:cover;display:block;" />
         <div class="brand-meta">
           <div class="brand-name">ROYALE <span>HUB</span></div>
           <div class="brand-sub">${escapeHtml(stickySub)}</div>
         </div>
       </div>
-      <a class="sticky-btn" href="${escapeHtml(playUrl)}" onclick="return openSmartApp(event);">${escapeHtml(stickyCta)}</a>
+      <a class="sticky-btn" href="${escapeHtml(playUrl)}" onclick="return openPlayStore(event);">${escapeHtml(stickyCta)}</a>
     </div>
   </div>
 
@@ -4717,7 +4719,7 @@ const server = http.createServer(async (req, res) => {
             <div class="teaser-fade"></div>
           </div>
           <div class="teaser-cta-wrap">
-            <a class="btn-primary" href="${escapeHtml(playUrl)}" onclick="return openSmartApp(event);">${escapeHtml(teaserCta)}</a>
+            <a class="btn-primary" href="${escapeHtml(articleFallbackUrl)}" onclick="return openArticleSmart(event);">${escapeHtml(teaserCta)}</a>
           </div>
         </div>
 
@@ -4736,7 +4738,7 @@ const server = http.createServer(async (req, res) => {
               )
               .join('')}
           </div>
-          <a class="btn-play-secondary" href="${escapeHtml(playUrl)}" onclick="return openSmartApp(event);">${escapeHtml(playStoreBtnLabel)}</a>
+          <a class="btn-play-secondary" href="${escapeHtml(playUrl)}" onclick="return openPlayStore(event);">${escapeHtml(playStoreBtnLabel)}</a>
         </div>
 
         <div class="source">${escapeHtml(sourceLabel)}</div>
@@ -4745,15 +4747,18 @@ const server = http.createServer(async (req, res) => {
   </div>
 
   <script>
-    function openSmartApp(ev) {
-      if (ev && ev.preventDefault) ev.preventDefault();
-      var deepLink = ${JSON.stringify(deepLink)};
-      var playUrl = ${JSON.stringify(playUrl)};
-      var isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
-      if (!isMobile) {
-        window.location.href = playUrl;
-        return false;
+    var playUrl = ${JSON.stringify(playUrl)};
+    var marketUrl = ${JSON.stringify(marketUrl)};
+    var deepLink = ${JSON.stringify(deepLink)};
+    var androidIntentUrl = ${JSON.stringify(androidIntentUrl)};
+    var articleFallbackUrl = ${JSON.stringify(articleFallbackUrl)};
+
+    function openPlayStore(ev) {
+      var isAndroid = /Android/i.test(navigator.userAgent || '');
+      if (!isAndroid) {
+        return true;
       }
+      if (ev && ev.preventDefault) ev.preventDefault();
       var settled = false;
       var onHide = function() {
         if (document.hidden || document.visibilityState === 'hidden') {
@@ -4763,13 +4768,44 @@ const server = http.createServer(async (req, res) => {
       document.addEventListener('visibilitychange', onHide, { once: true });
       window.addEventListener('pagehide', function() { settled = true; }, { once: true });
       try {
-        window.location.href = deepLink;
+        window.location.href = marketUrl;
       } catch (e) {
         void e;
       }
       setTimeout(function() {
         if (!settled && document.visibilityState !== 'hidden') {
           window.location.href = playUrl;
+        }
+      }, 500);
+      return false;
+    }
+
+    function openArticleSmart(ev) {
+      var isAndroid = /Android/i.test(navigator.userAgent || '');
+      if (!isAndroid) {
+        return true;
+      }
+      if (ev && ev.preventDefault) ev.preventDefault();
+      var settled = false;
+      var onHide = function() {
+        if (document.hidden || document.visibilityState === 'hidden') {
+          settled = true;
+        }
+      };
+      document.addEventListener('visibilitychange', onHide, { once: true });
+      window.addEventListener('pagehide', function() { settled = true; }, { once: true });
+      try {
+        window.location.href = androidIntentUrl || deepLink;
+      } catch (e) {
+        try {
+          window.location.href = deepLink;
+        } catch (err) {
+          void err;
+        }
+      }
+      setTimeout(function() {
+        if (!settled && document.visibilityState !== 'hidden') {
+          window.location.href = articleFallbackUrl;
         }
       }, 950);
       return false;
