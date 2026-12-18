@@ -4286,6 +4286,55 @@ const server = http.createServer(async (req, res) => {
     return res.end('Royale HUB: Decks & Stats Privacy Policy');
   }
 
+  // KULLANIM KOŞULLARI SAYFASI (/terms)
+  if (url.pathname === '/terms' || url.pathname === '/terms-of-use') {
+    const termsHtml = `<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Royale HUB: Decks &amp; Stats — Kullanım Koşulları / Terms of Use</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0B0F19; color: #E2E8F0; line-height: 1.6; padding: 28px 16px; }
+    .wrap { max-width: 780px; margin: 0 auto; background: #131A2A; border: 1px solid rgba(148,163,184,0.22); border-radius: 16px; padding: 28px 24px; }
+    h1 { color: #FBBF24; margin-top: 0; font-size: 22px; }
+    h2 { color: #F8FAFC; font-size: 16px; margin-top: 22px; border-bottom: 1px solid rgba(148,163,184,0.16); padding-bottom: 6px; }
+    p, li { color: #CBD5E1; font-size: 14px; }
+    a { color: #38BDF8; }
+    .muted { color: #94A3B8; font-size: 12px; }
+    .badge { display: inline-block; background: rgba(251,191,36,0.14); color: #FDE047; border: 1px solid rgba(251,191,36,0.35); border-radius: 999px; padding: 3px 10px; font-size: 11px; font-weight: 700; margin-bottom: 10px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="badge">ROYALE HUB • LEGAL</div>
+    <h1>Kullanım Koşulları / Terms of Use</h1>
+    <p class="muted">Son güncelleme / Last updated: 2026 • Paket / Package: com.royalehub.decksstats</p>
+
+    <h2>🇹🇷 Türkçe Özet</h2>
+    <ul>
+      <li><strong>Topluluk &amp; Uygulama Kuralları:</strong> Küresel Sohbet ve Desteni Paylaş bölümlerinde hakaret, spam, dolandırıcılık bağlantıları veya uygunsuz içerik yasaktır; ihlal eden hesaplar yönetici veya otomatik filtrelerce engellenebilir.</li>
+      <li><strong>Supercell Hayran İçeriği Politikası:</strong> Bu içerik Supercell tarafından onaylanmamış, desteklenmemiş veya özel olarak onay verilmemiştir ve Supercell bundan sorumlu değildir. Daha fazla bilgi için <a href="https://supercell.com/en/fan-content-policy/tr/" target="_blank" rel="noopener">Supercell Hayran İçeriği Politikası</a> sayfasını inceleyin.</li>
+      <li><strong>RoyaleHub Pro Abonelikleri:</strong> Aylık ve yıllık RoyaleHub Pro abonelikleri dönem sonunda Google Play üzerinden otomatik olarak yenilenir. Aboneliğinizi dilediğiniz zaman <a href="https://play.google.com/store/account/subscriptions?package=com.royalehub.decksstats" target="_blank" rel="noopener">Google Play Abonelikler</a> ekranından iptal edebilir veya yönetebilirsiniz.</li>
+      <li><strong>Reklamlar &amp; Veri Güvenliği:</strong> Ücretsiz planda Google AdMob reklamları gösterilir ve rızanız GDPR/UMP çerçevesinde yönetilir. Gizlilik detayları için <a href="/privacy">/privacy</a>, hesap silme talebi için <a href="/delete-account">/delete-account</a> sayfasını ziyaret edebilirsiniz.</li>
+      <li><strong>İletişim:</strong> <a href="mailto:tahakablann@gmail.com">tahakablann@gmail.com</a></li>
+    </ul>
+
+    <h2>🇺🇸 English Terms of Use</h2>
+    <ul>
+      <li><strong>Community Conduct:</strong> Harassment, hate speech, spam links, or abusive content in Global Chat or Deck Share is prohibited and may lead to content removal or account suspension.</li>
+      <li><strong>Supercell Fan Content Policy:</strong> This material is unofficial and is not endorsed by Supercell. For more information see <a href="https://supercell.com/en/fan-content-policy/" target="_blank" rel="noopener">Supercell's Fan Content Policy</a>.</li>
+      <li><strong>RoyaleHub Pro Subscriptions:</strong> Monthly and yearly RoyaleHub Pro plans auto-renew through Google Play unless cancelled before the end of the current billing period. You can manage or cancel anytime at <a href="https://play.google.com/store/account/subscriptions?package=com.royalehub.decksstats" target="_blank" rel="noopener">Google Play Subscriptions</a>.</li>
+      <li><strong>Advertising &amp; Privacy:</strong> Ad-supported access uses Google AdMob with GDPR/UMP consent controls available inside the app. Review our <a href="/privacy">Privacy Policy</a> or request account deletion at <a href="/delete-account">/delete-account</a>.</li>
+      <li><strong>Contact:</strong> <a href="mailto:tahakablann@gmail.com">tahakablann@gmail.com</a></li>
+    </ul>
+  </div>
+</body>
+</html>`;
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(termsHtml);
+  }
+
   // AKILLI HABER PAYLAŞIM & UYGULAMA İNDİRME HUNİSİ (/share/news/:id)
   if (req.method === 'GET' && url.pathname.startsWith('/share/news/')) {
     const rawId = url.pathname.slice('/share/news/'.length).replace(/\/+$/, '');
