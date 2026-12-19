@@ -68,6 +68,56 @@ const SESSIONS_FILE = path.join(DATA_DIR, 'auth-sessions.json');
 const GLOBAL_CHAT_FILE = path.join(DATA_DIR, 'global-chat.json');
 const DECK_SHARES_FILE = path.join(DATA_DIR, 'deck-shares.json');
 const NEWS_FILE = path.join(DATA_DIR, 'news.json');
+const APP_VERSION_FILE = path.join(DATA_DIR, 'app-version.json');
+const APP_STORE_PACKAGE = 'com.royalehub.decksstats';
+const APP_VERSION_DEFAULTS = Object.freeze({
+  platform: 'android',
+  latestVersionCode: 13,
+  minSupportedVersionCode: 1,
+  forceUpdate: false,
+});
+
+function toPositiveInt(value) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '') {
+    return null;
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num <= 0 || num > 100000000) {
+    return null;
+  }
+  return num;
+}
+
+function sanitizeStoredAppVersion(raw) {
+  const latest = toPositiveInt(raw?.latestVersionCode) || APP_VERSION_DEFAULTS.latestVersionCode;
+  let min = toPositiveInt(raw?.minSupportedVersionCode) || APP_VERSION_DEFAULTS.minSupportedVersionCode;
+  if (min > latest) min = APP_VERSION_DEFAULTS.minSupportedVersionCode;
+  return {
+    latestVersionCode: latest,
+    minSupportedVersionCode: min,
+    forceUpdate: raw?.forceUpdate === true,
+    updatedAt: raw?.updatedAt || null,
+  };
+}
+
+function buildAppVersionResponse() {
+  let stored = null;
+  try {
+    stored = readStore('app_version', APP_VERSION_FILE, APP_VERSION_DEFAULTS);
+  } catch (e) {
+    logServerNonFatal('app-version-read', e);
+  }
+  const safe = sanitizeStoredAppVersion(stored || APP_VERSION_DEFAULTS);
+  return {
+    platform: 'android',
+    latestVersionCode: safe.latestVersionCode,
+    minSupportedVersionCode: safe.minSupportedVersionCode,
+    forceUpdate: safe.forceUpdate,
+    storeUrl: `https://play.google.com/store/apps/details?id=${APP_STORE_PACKAGE}`,
+    marketUrl: `market://details?id=${APP_STORE_PACKAGE}`,
+    updatedAt: safe.updatedAt,
+  };
+}
 const ADMIN_REPORTS_FILE = path.join(DATA_DIR, 'admin-reports.json');
 const DECK_RATINGS_FILE = path.join(DATA_DIR, 'deck-ratings.json');
 const META_POOL_FILE = path.join(DATA_DIR, 'meta-decks-pool.json');
@@ -4927,6 +4977,49 @@ const server = http.createServer(async (req, res) => {
         onlineCount: getOnlineUsers().length,
       })
     );
+  }
+
+  // UYGULAMA SÜRÜM / GÜNCELLEME BİLGİSİ (/api/app-version) — herkese açık, yalnızca sürüm numaraları
+  if (url.pathname === '/api/app-version' && req.method === 'GET') {
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    return res.end(JSON.stringify(buildAppVersionResponse()));
+  }
+
+  // YÖNETİCİ: SÜRÜM & GÜNCELLEME KONTROLÜ (/api/admin/app-version)
+  if (url.pathname === '/api/admin/app-version' && (req.method === 'POST' || req.method === 'PUT')) {
+    const adminUser = getAuthUserFromRequest(req);
+    if (!adminUser?.isAdmin) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'ADMIN_REQUIRED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const latest = toPositiveInt(parsed?.latestVersionCode);
+      const min = toPositiveInt(parsed?.minSupportedVersionCode);
+      if (!latest || !min) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'INVALID_VERSION_CODE' }));
+      }
+      if (min > latest) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'MIN_GREATER_THAN_LATEST' }));
+      }
+      const next = {
+        latestVersionCode: latest,
+        minSupportedVersionCode: min,
+        forceUpdate: parsed?.forceUpdate === true,
+        updatedAt: new Date().toISOString(),
+      };
+      writeStore('app_version', APP_VERSION_FILE, next);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true, ...buildAppVersionResponse() }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
   }
 
   // İLETİŞİM & DESTEK MESAJLARI (/api/support)
