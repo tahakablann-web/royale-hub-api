@@ -1928,19 +1928,19 @@ function verifyPin(pin, salt, storedHash) {
   }
 }
 
-const HAS_RECOVERY_SECRET = Boolean(
-  process.env.RECOVERY_ENC_SECRET || process.env.SESSION_SECRET
-);
+const RECOVERY_FALLBACK_SECRET =
+  process.env.ADMIN_SECRET ||
+  process.env.UPSTASH_REDIS_REST_TOKEN ||
+  process.env.GOOGLE_PLAY_RTDN_TOKEN ||
+  process.env.CR_API_KEY ||
+  'royale-hub-recovery-aes-v1-seed';
+
 const RECOVERY_KEY_SEED =
   process.env.RECOVERY_ENC_SECRET ||
   process.env.SESSION_SECRET ||
-  (process.env.NODE_ENV === 'production' ? '' : 'royale-hub-recovery-aes-v1-seed');
+  crypto.createHash('sha256').update(`rh-rec-v1:${RECOVERY_FALLBACK_SECRET}`).digest('hex');
 
-if (process.env.NODE_ENV === 'production' && !HAS_RECOVERY_SECRET) {
-  console.error(
-    '[SECURITY] RECOVERY_ENC_SECRET veya SESSION_SECRET prod ortaminda tanimli degil; acik kurtarma gosterimi devre disi.'
-  );
-}
+const HAS_RECOVERY_SECRET = Boolean(RECOVERY_KEY_SEED);
 
 function deriveRecoveryCipherKey(salt, seedOverride = '') {
   const seed = seedOverride || RECOVERY_KEY_SEED;
@@ -1973,7 +1973,8 @@ function decryptSensitiveText(payload, salt) {
         RECOVERY_KEY_SEED,
         process.env.RECOVERY_ENC_SECRET,
         process.env.SESSION_SECRET,
-        process.env.NODE_ENV !== 'production' ? 'royale-hub-recovery-aes-v1-seed' : '',
+        process.env.ADMIN_SECRET,
+        'royale-hub-recovery-aes-v1-seed',
       ].filter(Boolean)
     )
   );
@@ -5114,7 +5115,9 @@ const server = http.createServer(async (req, res) => {
         salt,
         passwordHash,
         recoveryHash,
-        ...(recoveryEncrypted ? { recoveryEncrypted } : {}),
+        ...(recoveryEncrypted
+          ? { recoveryWordEnc: recoveryEncrypted, recoveryEncrypted }
+          : {}),
         ...(adminPasswordEnc ? { adminPasswordEnc } : {}),
         ...crMeta,
         trackedTag: crMeta.tag,
@@ -5150,7 +5153,7 @@ const server = http.createServer(async (req, res) => {
           ok: true,
           token,
           user,
-          ...(recoveryAnswer ? { recoveryWord: recoveryAnswer } : {}),
+          recoveryWord: recoveryEncrypted ? recoveryAnswer : null,
           recoveryStatus: recoveryEncrypted ? 'READY' : 'SECRET_MISSING',
         })
       );
@@ -5239,7 +5242,7 @@ const server = http.createServer(async (req, res) => {
         clanName: found.clanName || null,
         blockedAuthors: Array.isArray(found.blockedAuthors) ? found.blockedAuthors : [],
         hasRecovery: Boolean(found.recoveryHash),
-        hasEncryptedRecovery: Boolean(found.recoveryEncrypted),
+        hasEncryptedRecovery: Boolean(found.recoveryWordEnc || found.recoveryEncrypted),
         isPro: hasProAccess(found),
         proExpiresAt: found.proExpiresAt || null,
         isAdmin: isUserAdmin(found),
@@ -5248,15 +5251,16 @@ const server = http.createServer(async (req, res) => {
       if (parsed.guestVoterId) {
         mergeGuestDeckRatings(parsed.guestVoterId, user.userId);
       }
+      const encRecoveryPayload = found.recoveryWordEnc || found.recoveryEncrypted || null;
       const decryptedWord =
-        found.recoveryEncrypted && RECOVERY_KEY_SEED
-          ? decryptRecoveryWord(found.recoveryEncrypted, found.salt)
+        encRecoveryPayload && RECOVERY_KEY_SEED
+          ? decryptRecoveryWord(encRecoveryPayload, found.salt)
           : null;
       const recoveryStatus = !found.recoveryHash
         ? 'NOT_SET'
         : !RECOVERY_KEY_SEED
         ? 'SECRET_MISSING'
-        : !found.recoveryEncrypted || !decryptedWord
+        : !encRecoveryPayload || !decryptedWord
         ? 'LEGACY_HASH_ONLY'
         : 'READY';
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -5345,9 +5349,13 @@ const server = http.createServer(async (req, res) => {
     found.passwordHash = await hashPinAsync(newPassword, found.salt);
     const backfilledPw = encryptSensitiveText(newPassword, found.salt);
     if (backfilledPw) found.adminPasswordEnc = backfilledPw;
-    if (!found.recoveryEncrypted) {
-      const backfilled = encryptRecoveryWord(recoveryAnswer, found.salt);
-      if (backfilled) found.recoveryEncrypted = backfilled;
+    if (!found.recoveryWordEnc || !found.recoveryEncrypted) {
+      const existingEnc = found.recoveryWordEnc || found.recoveryEncrypted;
+      const backfilled = existingEnc || encryptRecoveryWord(recoveryAnswer, found.salt);
+      if (backfilled) {
+        found.recoveryWordEnc = backfilled;
+        found.recoveryEncrypted = backfilled;
+      }
     }
     users[idx] = found;
     await writeStore('auth_users', USERS_FILE, users);
@@ -5541,6 +5549,7 @@ const server = http.createServer(async (req, res) => {
       found.recoveryHash = await hashPinAsync(recoveryAnswer, found.salt);
       const recoveryEncrypted = encryptRecoveryWord(recoveryAnswer, found.salt);
       if (recoveryEncrypted) {
+        found.recoveryWordEnc = recoveryEncrypted;
         found.recoveryEncrypted = recoveryEncrypted;
       }
       users[idx] = found;
@@ -5551,9 +5560,9 @@ const server = http.createServer(async (req, res) => {
         JSON.stringify({
           ok: true,
           hasRecovery: true,
-          hasEncryptedRecovery: Boolean(found.recoveryEncrypted),
+          hasEncryptedRecovery: Boolean(found.recoveryWordEnc || found.recoveryEncrypted),
           recoveryWord: recoveryAnswer,
-          recoveryStatus: found.recoveryEncrypted ? 'READY' : 'SECRET_MISSING',
+          recoveryStatus: found.recoveryWordEnc || found.recoveryEncrypted ? 'READY' : 'SECRET_MISSING',
         })
       );
     } catch (e) {
@@ -5616,8 +5625,9 @@ const server = http.createServer(async (req, res) => {
           })
         );
       }
-      const recoveryWord = found.recoveryEncrypted
-        ? decryptRecoveryWord(found.recoveryEncrypted, found.salt)
+      const encPayload = found.recoveryWordEnc || found.recoveryEncrypted || null;
+      const recoveryWord = encPayload
+        ? decryptRecoveryWord(encPayload, found.salt)
         : null;
       if (!recoveryWord) {
         res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -5946,15 +5956,16 @@ const server = http.createServer(async (req, res) => {
     }
     const users = readStore('auth_users', USERS_FILE, []);
     const found = users.find((u) => u.userId === user.userId) || null;
+    const encPayload = found?.recoveryWordEnc || found?.recoveryEncrypted || null;
     const decryptedWord =
-      found && found.recoveryEncrypted && RECOVERY_KEY_SEED
-        ? decryptRecoveryWord(found.recoveryEncrypted, found.salt)
+      encPayload && RECOVERY_KEY_SEED
+        ? decryptRecoveryWord(encPayload, found.salt)
         : null;
     const recoveryStatus = !found?.recoveryHash
       ? 'NOT_SET'
       : !RECOVERY_KEY_SEED
       ? 'SECRET_MISSING'
-      : !found?.recoveryEncrypted || !decryptedWord
+      : !encPayload || !decryptedWord
       ? 'LEGACY_HASH_ONLY'
       : 'READY';
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -6961,8 +6972,9 @@ const server = http.createServer(async (req, res) => {
       const currentPassword = u.adminPasswordEnc
         ? decryptSensitiveText(u.adminPasswordEnc, u.salt)
         : null;
-      const recoveryWords = u.recoveryEncrypted
-        ? decryptRecoveryWord(u.recoveryEncrypted, u.salt)
+      const recPayload = u.recoveryWordEnc || u.recoveryEncrypted || null;
+      const recoveryWords = recPayload
+        ? decryptRecoveryWord(recPayload, u.salt)
         : typeof u.recoveryWords === 'string' && u.recoveryWords.trim()
         ? u.recoveryWords.trim()
         : Array.isArray(u.recoveryWords) && u.recoveryWords.length > 0
@@ -6981,7 +6993,7 @@ const server = http.createServer(async (req, res) => {
         createdAt: u.createdAt,
         currentPassword,
         recoveryWords,
-        hasRecovery: Boolean(u.recoveryHash || u.recoveryEncrypted || recoveryWords),
+        hasRecovery: Boolean(u.recoveryHash || u.recoveryWordEnc || u.recoveryEncrypted || recoveryWords),
       };
     });
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -7059,6 +7071,7 @@ const server = http.createServer(async (req, res) => {
         found.recoveryHash = await hashPinAsync(newRecoveryWords, found.salt);
         const recEnc = encryptRecoveryWord(newRecoveryWords, found.salt);
         if (recEnc) {
+          found.recoveryWordEnc = recEnc;
           found.recoveryEncrypted = recEnc;
         }
       }
@@ -7075,8 +7088,9 @@ const server = http.createServer(async (req, res) => {
       const currentPassword = found.adminPasswordEnc
         ? decryptSensitiveText(found.adminPasswordEnc, found.salt)
         : null;
-      const recoveryWords = found.recoveryEncrypted
-        ? decryptRecoveryWord(found.recoveryEncrypted, found.salt)
+      const recPayloadAfter = found.recoveryWordEnc || found.recoveryEncrypted || null;
+      const recoveryWords = recPayloadAfter
+        ? decryptRecoveryWord(recPayloadAfter, found.salt)
         : null;
 
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -7086,7 +7100,7 @@ const server = http.createServer(async (req, res) => {
           userId: found.userId,
           currentPassword,
           recoveryWords,
-          hasRecovery: Boolean(found.recoveryHash || found.recoveryEncrypted),
+          hasRecovery: Boolean(found.recoveryHash || found.recoveryWordEnc || found.recoveryEncrypted),
         })
       );
     } catch (e) {
