@@ -134,17 +134,35 @@ const ADMIN_TAGS = (process.env.ADMIN_TAGS || '#2P29Q0UU2')
   .map((s) => s.trim().toUpperCase())
   .filter(Boolean);
 
-const MAIL_WEBHOOK_URL =
-  (process.env.MAIL_WEBHOOK_URL || '').trim() ||
-  'https://script.google.com/macros/s/AKfycbw-znYesMBOJxGCQ1MiALNblerHPMYPQeMcjrpp35YiDvnLf3gDcg1c5k3FahocK-9tUA/exec';
-const MAIL_WEBHOOK_SECRET =
-  (process.env.MAIL_WEBHOOK_SECRET || '').trim() ||
-  'royalehub_gizli_kod_2026';
+const inFlightRegEmails = new Set();
+const inFlightRegTags = new Set();
 
-const OTP_TTL_SEC = 900;
-const OTP_RESEND_COOLDOWN_MS = 30 * 1000;
-const OTP_MAX_ATTEMPTS = 5;
-const localRegOtpMap = new Map();
+const COMMON_WEAK_PASSWORDS = new Set([
+  '123456',
+  '1234567',
+  '12345678',
+  '123456789',
+  '000000',
+  '111111',
+  '654321',
+  'password',
+  'password123',
+  'qwerty',
+  'qwerty123',
+  'abc123',
+  'admin123',
+  'royale',
+  'clashroyale',
+]);
+
+function isWeakPassword(raw) {
+  const pw = String(raw || '');
+  if (pw.trim().length < 6) return true;
+  const lower = pw.trim().toLowerCase();
+  if (COMMON_WEAK_PASSWORDS.has(lower)) return true;
+  if (/^(.)\1+$/.test(lower)) return true;
+  return false;
+}
 
 function normalizePlayerTag(raw) {
   let s = String(raw || '').trim().toUpperCase().replace(/O/g, '0');
@@ -174,170 +192,6 @@ function findUserByTag(users, normalizedTag, excludeUserId = '') {
       return t1 === target || t2 === target;
     }) || null
   );
-}
-
-function regOtpRedisKey(email) {
-  return `rh_reg_otp:${String(email || '').trim().toLowerCase()}`;
-}
-
-function pwdOtpRedisKey(userId) {
-  return `rh_pwd_otp:${String(userId || '').trim()}`;
-}
-
-async function getOtpRecordByKey(key) {
-  if (CLOUD_STORE_ENABLED) {
-    const res = await upstashCommand(['GET', key]);
-    if (res && typeof res.result === 'string' && res.result) {
-      try {
-        return JSON.parse(res.result);
-      } catch (e) {
-        logServerNonFatal('otp-parse', e);
-        return null;
-      }
-    }
-    return null;
-  }
-  const entry = localRegOtpMap.get(key);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
-    localRegOtpMap.delete(key);
-    return null;
-  }
-  return entry.data;
-}
-
-async function setOtpRecordByKey(key, data, ttlSec = OTP_TTL_SEC) {
-  const safeTtl = Math.max(10, Math.floor(Number(ttlSec) || OTP_TTL_SEC));
-  if (CLOUD_STORE_ENABLED) {
-    const res = await upstashCommand(['SET', key, JSON.stringify(data), 'EX', String(safeTtl)]);
-    return Boolean(res && !res.error);
-  }
-  localRegOtpMap.set(key, {
-    data,
-    expiresAt: Date.now() + safeTtl * 1000,
-  });
-  return true;
-}
-
-async function deleteOtpRecordByKey(key) {
-  if (CLOUD_STORE_ENABLED) {
-    await upstashCommand(['DEL', key]);
-  }
-  localRegOtpMap.delete(key);
-}
-
-const getRegOtpRecord = (email) => getOtpRecordByKey(regOtpRedisKey(email));
-const setRegOtpRecord = (email, data, ttlSec = OTP_TTL_SEC) =>
-  setOtpRecordByKey(regOtpRedisKey(email), data, ttlSec);
-const deleteRegOtpRecord = (email) => deleteOtpRecordByKey(regOtpRedisKey(email));
-
-const getPwdOtpRecord = (userId) => getOtpRecordByKey(pwdOtpRedisKey(userId));
-const setPwdOtpRecord = (userId, data, ttlSec = OTP_TTL_SEC) =>
-  setOtpRecordByKey(pwdOtpRedisKey(userId), data, ttlSec);
-const deletePwdOtpRecord = (userId) => deleteOtpRecordByKey(pwdOtpRedisKey(userId));
-
-function buildOtpEmailHtml({
-  code,
-  subtitle = 'E-posta Doğrulama Kodu',
-  accountLabel = 'Bağlanacak Hesap',
-  accountName = '',
-  accountTag = '',
-  trophies = null,
-  bodyNote = 'Bu tek kullanımlık kod <strong style="color:#F8FAFC;">15 dakika</strong> boyunca geçerlidir.',
-  footerNote = 'Bu işlemi sen başlatmadıysan bu e-postayı görmezden gelebilirsin.',
-}) {
-  const safeName = sanitizeChatText(accountName || '', 32);
-  const safeTag = String(accountTag || '');
-  const safeTrophies = typeof trophies === 'number' ? trophies : null;
-  const accountLine = safeName
-    ? `<div style="font-size:13px;color:#CBD5E1;margin-bottom:14px;">${accountLabel}: <strong style="color:#FFFFFF;">${safeName}</strong>${safeTag ? ` (${safeTag})` : ''}${safeTrophies !== null ? ` • 🏆 ${safeTrophies}` : ''}</div>`
-    : '';
-  return `<!DOCTYPE html>
-<html lang="tr">
-<head><meta charset="UTF-8" /></head>
-<body style="margin:0;padding:24px;background:#0B0F19;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#E2E8F0;">
-  <div style="max-width:480px;margin:0 auto;background:#131B2E;border:1px solid rgba(255,184,0,0.35);border-radius:16px;padding:28px;text-align:center;">
-    <img src="https://royale-hub-api.onrender.com/logo.png" alt="Royale HUB" width="72" height="72" style="display:block;margin:0 auto 14px auto;border-radius:16px;border:2px solid #f59e0b;" />
-    <div style="font-size:22px;font-weight:900;color:#FFB800;letter-spacing:0.6px;margin-bottom:6px;">ROYALE HUB</div>
-    <div style="font-size:13px;color:#94A3B8;margin-bottom:20px;">${subtitle}</div>
-    <div style="background:#0B1120;border:1px dashed rgba(255,184,0,0.55);border-radius:12px;padding:18px 12px;margin:0 auto 18px;">
-      <div style="font-size:32px;font-weight:900;letter-spacing:8px;color:#FDE047;font-family:monospace;">${code}</div>
-    </div>
-    ${accountLine}
-    <p style="font-size:13px;line-height:1.5;color:#94A3B8;margin:0 0 8px;">${bodyNote}</p>
-    <p style="font-size:11px;color:#64748B;margin:0;">${footerNote}</p>
-  </div>
-</body>
-</html>`;
-}
-
-async function sendOtpMailWebhook({ to, subject, htmlBody }) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 14000);
-  try {
-    const resp = await fetch(MAIL_WEBHOOK_URL, {
-      method: 'POST',
-      redirect: 'follow',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        secret: MAIL_WEBHOOK_SECRET,
-        to,
-        subject,
-        html: htmlBody,
-      }),
-      signal: controller.signal,
-    });
-    const text = await resp.text();
-    let parsed = null;
-    try {
-      parsed = JSON.parse(text);
-    } catch (e) {
-      parsed = null;
-    }
-    if (!resp.ok || !parsed || parsed.ok !== true) {
-      logServerNonFatal('mail-webhook', new Error(`status=${resp.status} body=${String(text).slice(0, 180)}`));
-      return { ok: false, status: resp.status, body: parsed || text };
-    }
-    return { ok: true, data: parsed };
-  } catch (err) {
-    logServerNonFatal('mail-webhook', err);
-    return { ok: false, error: err?.message || 'MAIL_WEBHOOK_ERROR' };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function sendRegOtpMailWebhook(email, code, playerMeta = {}) {
-  const htmlBody = buildOtpEmailHtml({
-    code,
-    subtitle: 'E-posta Doğrulama Kodu',
-    accountLabel: 'Bağlanacak Hesap',
-    accountName: playerMeta.name,
-    accountTag: playerMeta.tag,
-    trophies: typeof playerMeta.trophies === 'number' ? playerMeta.trophies : null,
-  });
-  return sendOtpMailWebhook({
-    to: email,
-    subject: 'Royale HUB - E-posta Doğrulama Kodu',
-    htmlBody,
-  });
-}
-
-async function sendPwdOtpMailWebhook(email, code, accountMeta = {}) {
-  const htmlBody = buildOtpEmailHtml({
-    code,
-    subtitle: 'Şifre Değiştirme Doğrulama Kodu',
-    accountLabel: 'Hesap',
-    accountName: accountMeta.name,
-    accountTag: accountMeta.tag,
-    bodyNote: 'Şifre güncelleme için tek kullanımlık kodun <strong style="color:#F8FAFC;">15 dakika</strong> boyunca geçerlidir.',
-    footerNote: 'Bu şifre değiştirme talebini sen başlatmadıysan hemen hesap şifreni yenile.',
-  });
-  return sendOtpMailWebhook({
-    to: email,
-    subject: 'Royale HUB - Şifre Değiştirme Doğrulama Kodu',
-    htmlBody,
-  });
 }
 
 const DEFAULT_NEWS_ITEMS = [
@@ -2688,9 +2542,15 @@ async function readPostBody(req, options = {}) {
 
 function getRateKeyIdentity(req, user = null) {
   if (user && user.userId) return `u:${user.userId}`;
-  return String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local')
-    .split(',')[0]
-    .trim();
+  const rawIp = Array.isArray(req.headers['x-forwarded-for'])
+    ? req.headers['x-forwarded-for'][0]
+    : req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local';
+  return (
+    String(rawIp)
+      .split(',')[0]
+      .trim()
+      .replace(/^::ffff:/, '') || 'local'
+  );
 }
 
 const rateLimitBuckets = new Map();
@@ -5121,17 +4981,28 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 1A) KAYIT İÇİN 6 HANELİ E-POSTA DOĞRULAMA KODU GÖNDER (/api/auth/send-register-code)
+  // 1A) ESKİ İSTEMCİ OTP ROTASI KAPATILDI (/api/auth/send-register-code -> 410 UPGRADE_REQUIRED)
   if (url.pathname === '/api/auth/send-register-code' && req.method === 'POST') {
-    if (isRateLimited(req, 'auth_send_reg_code', 12, 60 * 1000)) {
+    res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify({ error: 'UPGRADE_REQUIRED' }));
+  }
+
+  // 1B) TEK ADIMLI DOĞRUDAN KAYIT (/api/auth/register)
+  if (url.pathname === '/api/auth/register' && req.method === 'POST') {
+    if (
+      isRateLimited(req, 'auth_register_min', 3, 60 * 1000) ||
+      isRateLimited(req, 'auth_register_hr', 10, 60 * 60 * 1000)
+    ) {
       res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
     }
+    let lockedEmail = '';
+    let lockedTag = '';
     try {
       const parsed = await readPostBody(req);
       const email = String(parsed.email || '').trim().toLowerCase();
       const password = String(parsed.password || '');
-      const recoveryAnswer = String(parsed.recoveryAnswer || '').trim().toLowerCase();
+      const recoveryAnswer = String(parsed.recoveryAnswer ?? parsed.recoveryWord ?? '').trim().toLowerCase();
       const optTag = normalizePlayerTag(parsed.tag);
 
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -5141,6 +5012,10 @@ const server = http.createServer(async (req, res) => {
       if (password.length < 6) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'PASSWORD_TOO_SHORT' }));
+      }
+      if (isWeakPassword(password)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'WEAK_PASSWORD' }));
       }
       if (recoveryAnswer.length < 2) {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -5155,13 +5030,25 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: 'INVALID_CR_TAG' }));
       }
 
-      // 1) Anlık veritabanı tekilliği kontrolü (Supercell API beklemeden)
-      const users = [...readStore('auth_users', USERS_FILE, [])];
-      if (findUserByEmail(users, email)) {
+      if (inFlightRegEmails.has(email)) {
         res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'EMAIL_ALREADY_REGISTERED' }));
+        return res.end(JSON.stringify({ error: 'EMAIL_ALREADY_EXISTS' }));
       }
-      if (findUserByTag(users, optTag)) {
+      if (inFlightRegTags.has(optTag)) {
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
+      }
+      inFlightRegEmails.add(email);
+      inFlightRegTags.add(optTag);
+      lockedEmail = email;
+      lockedTag = optTag;
+
+      const usersBefore = [...readStore('auth_users', USERS_FILE, [])];
+      if (findUserByEmail(usersBefore, email)) {
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'EMAIL_ALREADY_EXISTS' }));
+      }
+      if (findUserByTag(usersBefore, optTag)) {
         res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
       }
@@ -5170,44 +5057,39 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: 'TAG_RESERVED' }));
       }
 
-      const existingOtp = await getRegOtpRecord(email);
-      if (existingOtp && Date.now() - Number(existingOtp.sentAt || 0) < OTP_RESEND_COOLDOWN_MS) {
-        const retryAfterSec = Math.max(
-          1,
-          Math.ceil((OTP_RESEND_COOLDOWN_MS - (Date.now() - Number(existingOtp.sentAt || 0))) / 1000)
-        );
-        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'OTP_COOLDOWN', retryAfterSec }));
-      }
-
-      // 2) Supercell API'den oyuncuyu doğrula (1 otomatik retry ile)
-      let scRes;
+      let verifiedTag = optTag;
+      let verifiedName = '';
+      let verifiedTrophies = 0;
+      let verifiedClanName = null;
       try {
-        scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey, {
-          maxRetries: 1,
-          timeoutMs: 10000,
+        const scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey, {
+          maxRetries: 0,
+          timeoutMs: 4500,
         });
+        if (scRes.status === 404) {
+          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: 'TAG_NOT_FOUND' }));
+        }
+        if (scRes.status === 200 && scRes.data?.tag) {
+          verifiedTag = scRes.data.tag;
+          verifiedName = scRes.data.name || '';
+          verifiedTrophies = typeof scRes.data.trophies === 'number' ? scRes.data.trophies : 0;
+          verifiedClanName = scRes.data.clan?.name || null;
+        }
       } catch (scErr) {
-        logServerNonFatal('send-reg-code-sc', scErr);
-        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
-      }
-      if (scRes.status === 404) {
-        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'TAG_NOT_FOUND' }));
-      }
-      if (scRes.status !== 200 || !scRes.data?.tag || !scRes.data?.name) {
-        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
+        logServerNonFatal('register-sc-fallback', scErr);
       }
 
-      if (findUserByTag(users, scRes.data.tag)) {
+      const users = [...readStore('auth_users', USERS_FILE, [])];
+      if (findUserByEmail(users, email)) {
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'EMAIL_ALREADY_EXISTS' }));
+      }
+      if (findUserByTag(users, verifiedTag)) {
         res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
       }
 
-      // 3) Kayıt bilgilerini (hashlenmiş) + 6 haneli OTP'yi Redis'te 15 dk sakla ve e-posta gönder
-      const code = String(crypto.randomInt(100000, 1000000));
       const salt = crypto.randomBytes(16).toString('hex');
       const [passwordHash, recoveryHash] = await Promise.all([
         hashPinAsync(password, salt),
@@ -5215,214 +5097,13 @@ const server = http.createServer(async (req, res) => {
       ]);
       const recoveryEncrypted = encryptRecoveryWord(recoveryAnswer, salt);
       const adminPasswordEnc = encryptSensitiveText(password, salt);
-      const trophiesNum = typeof scRes.data.trophies === 'number' ? scRes.data.trophies : 0;
-      const clanNameVal = scRes.data.clan?.name || null;
-
-      const otpPayload = {
-        code,
-        sentAt: Date.now(),
-        attempts: 0,
-        email,
-        tag: scRes.data.tag,
-        playerName: scRes.data.name,
-        trophies: trophiesNum,
-        clanName: clanNameVal,
-        salt,
-        passwordHash,
-        recoveryHash,
-        recoveryEncrypted: recoveryEncrypted || null,
-        adminPasswordEnc: adminPasswordEnc || null,
-      };
-      const savedOk = await setRegOtpRecord(email, otpPayload, OTP_TTL_SEC);
-      if (!savedOk) {
-        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'OTP_STORE_UNAVAILABLE' }));
-      }
-
-      const mailRes = await sendRegOtpMailWebhook(email, code, {
-        name: scRes.data.name,
-        tag: scRes.data.tag,
-        trophies: trophiesNum,
-      });
-      if (!mailRes.ok) {
-        await deleteRegOtpRecord(email);
-        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'MAIL_SEND_FAILED' }));
-      }
-
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(
-        JSON.stringify({
-          ok: true,
-          email,
-          cooldownSec: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
-          expiresInSec: OTP_TTL_SEC,
-          playerPreview: {
-            tag: scRes.data.tag,
-            name: sanitizeChatText(scRes.data.name, 24) || scRes.data.name,
-            trophies: trophiesNum,
-            clanName: clanNameVal,
-          },
-        })
-      );
-    } catch (e) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
-    }
-  }
-
-  // 1B) 6 HANELİ KOD DOĞRULAMA VE OTOMATİK OYUN İÇİ İSİMLİ KAYIT (/api/auth/register)
-  if (url.pathname === '/api/auth/register' && req.method === 'POST') {
-    if (isRateLimited(req, 'auth_register', 10, 60 * 1000)) {
-      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
-    }
-    try {
-      const parsed = await readPostBody(req);
-      const email = String(parsed.email || '').trim().toLowerCase();
-      const password = String(parsed.password || '');
-      const recoveryAnswer = String(parsed.recoveryAnswer || '').trim().toLowerCase();
-      const parsedTag = parsed.tag ? normalizePlayerTag(parsed.tag) : '';
-      const code = String(parsed.code || parsed.verificationCode || '').trim();
-
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'INVALID_EMAIL' }));
-      }
-      if (!/^\d{6}$/.test(code)) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'OTP_INVALID_FORMAT' }));
-      }
-
-      const users = [...readStore('auth_users', USERS_FILE, [])];
-      if (findUserByEmail(users, email)) {
-        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'EMAIL_ALREADY_REGISTERED' }));
-      }
-
-      const otpRecord = await getRegOtpRecord(email);
-      if (!otpRecord || !otpRecord.code) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'OTP_EXPIRED_OR_MISSING' }));
-      }
-
-      const optTag = parsedTag || normalizePlayerTag(otpRecord.tag);
-      if (!optTag) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'CR_TAG_REQUIRED' }));
-      }
-      if (!isValidPlayerTagFormat(optTag)) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'INVALID_CR_TAG' }));
-      }
-      if (otpRecord.tag && normalizePlayerTag(otpRecord.tag) !== optTag) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'OTP_TAG_MISMATCH' }));
-      }
-      if (findUserByTag(users, optTag)) {
-        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
-      }
-      if (ADMIN_TAGS.includes(optTag) && !ADMIN_EMAILS.includes(email)) {
-        res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'TAG_RESERVED' }));
-      }
-
-      const prevAttempts = Number(otpRecord.attempts || 0);
-      if (prevAttempts >= OTP_MAX_ATTEMPTS) {
-        await deleteRegOtpRecord(email);
-        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'OTP_MAX_ATTEMPTS' }));
-      }
-      if (code !== String(otpRecord.code)) {
-        const nextAttempts = prevAttempts + 1;
-        if (nextAttempts >= OTP_MAX_ATTEMPTS) {
-          await deleteRegOtpRecord(email);
-          res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify({ error: 'OTP_MAX_ATTEMPTS' }));
-        }
-        const elapsedSec = Math.floor((Date.now() - Number(otpRecord.sentAt || Date.now())) / 1000);
-        const remainingTtl = Math.max(30, OTP_TTL_SEC - elapsedSec);
-        await setRegOtpRecord(email, { ...otpRecord, attempts: nextAttempts }, remainingTtl);
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(
-          JSON.stringify({
-            error: 'OTP_INVALID',
-            remainingAttempts: OTP_MAX_ATTEMPTS - nextAttempts,
-          })
-        );
-      }
-
-      let verifiedTag = otpRecord.tag ? normalizePlayerTag(otpRecord.tag) : optTag;
-      let verifiedName = otpRecord.playerName ? String(otpRecord.playerName) : '';
-      let verifiedTrophies = typeof otpRecord.trophies === 'number' ? otpRecord.trophies : 0;
-      let verifiedClanName = otpRecord.clanName || null;
-
-      if (!verifiedName) {
-        let scRes;
-        try {
-          scRes = await fetchFromSupercell(`/players/${encodeURIComponent(optTag)}`, customKey, {
-            maxRetries: 1,
-            timeoutMs: 10000,
-          });
-        } catch (scErr) {
-          logServerNonFatal('register-sc', scErr);
-          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
-        }
-        if (scRes.status === 404) {
-          res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify({ error: 'TAG_NOT_FOUND' }));
-        }
-        if (scRes.status !== 200 || !scRes.data?.tag || !scRes.data?.name) {
-          res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify({ error: 'SUPERCELL_UNAVAILABLE' }));
-        }
-        verifiedTag = scRes.data.tag;
-        verifiedName = scRes.data.name;
-        verifiedTrophies = typeof scRes.data.trophies === 'number' ? scRes.data.trophies : 0;
-        verifiedClanName = scRes.data.clan?.name || null;
-      }
-
-      if (findUserByTag(users, verifiedTag)) {
-        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'TAG_ALREADY_REGISTERED' }));
-      }
-
-      let salt = otpRecord.salt || '';
-      let passwordHash = otpRecord.passwordHash || '';
-      let recoveryHash = otpRecord.recoveryHash || '';
-      let recoveryEncrypted = otpRecord.recoveryEncrypted || null;
-      let adminPasswordEnc = otpRecord.adminPasswordEnc || null;
-
-      if (!salt || !passwordHash || !recoveryHash) {
-        if (password.length < 6) {
-          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify({ error: 'PASSWORD_TOO_SHORT' }));
-        }
-        if (recoveryAnswer.length < 2) {
-          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify({ error: 'RECOVERY_REQUIRED' }));
-        }
-        salt = crypto.randomBytes(16).toString('hex');
-        [passwordHash, recoveryHash] = await Promise.all([
-          hashPinAsync(password, salt),
-          hashPinAsync(recoveryAnswer, salt),
-        ]);
-        recoveryEncrypted = encryptRecoveryWord(recoveryAnswer, salt);
-        adminPasswordEnc = encryptSensitiveText(password, salt);
-      } else if (!adminPasswordEnc && password) {
-        adminPasswordEnc = encryptSensitiveText(password, salt);
-      }
 
       const crMeta = {
         tag: verifiedTag,
         trophies: verifiedTrophies,
         clanName: verifiedClanName,
       };
-      const accountName = sanitizeChatText(verifiedName, 24) || verifiedTag;
-
-      await deleteRegOtpRecord(email);
+      const accountName = sanitizeChatText(verifiedName || verifiedTag, 24) || verifiedTag;
 
       const userId = 'u-' + crypto.randomBytes(8).toString('hex');
       const tagVerified = isUserAdmin({ email, tag: crMeta.tag });
@@ -5476,6 +5157,9 @@ const server = http.createServer(async (req, res) => {
     } catch (e) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    } finally {
+      if (lockedEmail) inFlightRegEmails.delete(lockedEmail);
+      if (lockedTag) inFlightRegTags.delete(lockedTag);
     }
   }
 
@@ -5632,12 +5316,18 @@ const server = http.createServer(async (req, res) => {
     newPassword,
     invalidateAllSessions = false,
     exceptToken = '',
+    hideAccountExistence = false,
   }) {
     if (newPassword.length < 6) {
       return { status: 400, error: 'PASSWORD_TOO_SHORT' };
     }
+    if (isWeakPassword(newPassword)) {
+      return { status: 400, error: 'WEAK_PASSWORD' };
+    }
     if (idx < 0 || !users[idx]) {
-      return { status: 404, error: 'ACCOUNT_NOT_FOUND' };
+      return hideAccountExistence
+        ? { status: 401, error: 'INVALID_RECOVERY_KEY' }
+        : { status: 404, error: 'ACCOUNT_NOT_FOUND' };
     }
     const found = users[idx];
     const lockState = checkPasswordLock(found);
@@ -5646,7 +5336,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (!found.recoveryHash || !(await verifyPinAsync(recoveryAnswer, found.salt, found.recoveryHash))) {
       recordFailedPasswordAttempt(users, idx);
-      return { status: 401, error: 'WRONG_RECOVERY' };
+      return {
+        status: 401,
+        error: hideAccountExistence ? 'INVALID_RECOVERY_KEY' : 'WRONG_RECOVERY',
+      };
     }
     clearPasswordAttempts(users, idx);
     found.passwordHash = await hashPinAsync(newPassword, found.salt);
@@ -5666,14 +5359,17 @@ const server = http.createServer(async (req, res) => {
 
   // 3) ŞİFRE SIFIRLAMA / KURTARMA (/api/auth/forgot-password)
   if (url.pathname === '/api/auth/forgot-password' && req.method === 'POST') {
-    if (isRateLimited(req, 'auth_forgot', 5, 5 * 60 * 1000)) {
+    if (
+      isRateLimited(req, 'auth_forgot_min', 3, 60 * 1000) ||
+      isRateLimited(req, 'auth_forgot_hr', 10, 60 * 60 * 1000)
+    ) {
       res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
     }
     try {
       const parsed = await readPostBody(req);
       const email = String(parsed.email || '').trim().toLowerCase();
-      const recoveryAnswer = String(parsed.recoveryAnswer || '').trim().toLowerCase();
+      const recoveryAnswer = String(parsed.recoveryAnswer ?? parsed.recoveryWord ?? '').trim().toLowerCase();
       const newPassword = String(parsed.newPassword || '');
 
       const users = [...readStore('auth_users', USERS_FILE, [])];
@@ -5684,6 +5380,7 @@ const server = http.createServer(async (req, res) => {
         recoveryAnswer,
         newPassword,
         invalidateAllSessions: true,
+        hideAccountExistence: true,
       });
       if (!result.ok) {
         res.writeHead(result.status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -5793,166 +5490,14 @@ const server = http.createServer(async (req, res) => {
     };
   }
 
-  // OTURUM AÇIKKEN E-POSTA DOĞRULAMA KODU İLE ŞİFRE DEĞİŞTİRME — KOD GÖNDER
-  if (url.pathname === '/api/auth/send-password-change-code' && req.method === 'POST') {
-    const authUser = getAuthUserFromRequest(req);
-    if (!authUser) {
-      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ error: 'UNAUTHORIZED' }));
-    }
-    if (isRateLimited(req, 'auth_send_pwd_otp', 10, 60 * 1000, authUser)) {
-      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
-    }
-    try {
-      const users = [...readStore('auth_users', USERS_FILE, [])];
-      const found = users.find((u) => u.userId === authUser.userId);
-      if (!found) {
-        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'ACCOUNT_NOT_FOUND' }));
-      }
-      const userEmail = String(found.email || '').trim().toLowerCase();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(userEmail)) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'INVALID_EMAIL' }));
-      }
-      const existingOtp = await getPwdOtpRecord(found.userId);
-      if (existingOtp && Date.now() - Number(existingOtp.sentAt || 0) < OTP_RESEND_COOLDOWN_MS) {
-        const retryAfterSec = Math.max(
-          1,
-          Math.ceil((OTP_RESEND_COOLDOWN_MS - (Date.now() - Number(existingOtp.sentAt || 0))) / 1000)
-        );
-        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'OTP_COOLDOWN', retryAfterSec }));
-      }
-
-      const code = String(crypto.randomInt(100000, 1000000));
-      const otpPayload = {
-        code,
-        sentAt: Date.now(),
-        attempts: 0,
-        userId: found.userId,
-        email: userEmail,
-      };
-      const savedOk = await setPwdOtpRecord(found.userId, otpPayload, OTP_TTL_SEC);
-      if (!savedOk) {
-        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'OTP_STORE_UNAVAILABLE' }));
-      }
-
-      const mailRes = await sendPwdOtpMailWebhook(userEmail, code, {
-        name: found.username || authUser.displayName || '',
-        tag: found.tag || '',
-      });
-      if (!mailRes.ok) {
-        await deletePwdOtpRecord(found.userId);
-        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'MAIL_SEND_FAILED' }));
-      }
-
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(
-        JSON.stringify({
-          ok: true,
-          email: userEmail,
-          cooldownSec: Math.round(OTP_RESEND_COOLDOWN_MS / 1000),
-          expiresInSec: OTP_TTL_SEC,
-        })
-      );
-    } catch (e) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
-    }
-  }
-
-  // OTURUM AÇIKKEN E-POSTA DOĞRULAMA KODU İLE ŞİFRE DEĞİŞTİRME — KODU ONAYLA & ŞİFREYİ GÜNCELLE
-  if (url.pathname === '/api/auth/change-password-by-email' && req.method === 'POST') {
-    const authUser = getAuthUserFromRequest(req);
-    if (!authUser) {
-      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ error: 'UNAUTHORIZED' }));
-    }
-    if (isRateLimited(req, 'auth_change_pw_email', 10, 60 * 1000, authUser)) {
-      res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ error: 'RATE_LIMITED' }));
-    }
-    try {
-      const parsed = await readPostBody(req);
-      const code = String(parsed.code || parsed.verificationCode || '').trim();
-      const newPassword = String(parsed.newPassword || '');
-
-      if (!/^\d{6}$/.test(code)) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'OTP_INVALID_FORMAT' }));
-      }
-      if (newPassword.length < 6) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'PASSWORD_TOO_SHORT' }));
-      }
-
-      const users = [...readStore('auth_users', USERS_FILE, [])];
-      const idx = users.findIndex((u) => u.userId === authUser.userId);
-      if (idx < 0) {
-        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'ACCOUNT_NOT_FOUND' }));
-      }
-      const found = users[idx];
-      const lockState = checkPasswordLock(found);
-      if (lockState.locked) {
-        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(
-          JSON.stringify({ error: 'ACCOUNT_LOCKED_TEMP', retryAfterSec: lockState.retryAfterSec })
-        );
-      }
-
-      const otpRecord = await getPwdOtpRecord(found.userId);
-      if (!otpRecord || !otpRecord.code) {
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'OTP_EXPIRED_OR_MISSING' }));
-      }
-
-      const prevAttempts = Number(otpRecord.attempts || 0);
-      if (prevAttempts >= OTP_MAX_ATTEMPTS) {
-        await deletePwdOtpRecord(found.userId);
-        res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: 'OTP_MAX_ATTEMPTS' }));
-      }
-      if (code !== String(otpRecord.code)) {
-        const nextAttempts = prevAttempts + 1;
-        if (nextAttempts >= OTP_MAX_ATTEMPTS) {
-          await deletePwdOtpRecord(found.userId);
-          res.writeHead(429, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify({ error: 'OTP_MAX_ATTEMPTS' }));
-        }
-        const elapsedSec = Math.floor((Date.now() - Number(otpRecord.sentAt || Date.now())) / 1000);
-        const remainingTtl = Math.max(30, OTP_TTL_SEC - elapsedSec);
-        await setPwdOtpRecord(found.userId, { ...otpRecord, attempts: nextAttempts }, remainingTtl);
-        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(
-          JSON.stringify({
-            error: 'OTP_INVALID',
-            remainingAttempts: OTP_MAX_ATTEMPTS - nextAttempts,
-          })
-        );
-      }
-
-      await deletePwdOtpRecord(found.userId);
-      clearPasswordAttempts(users, idx);
-      if (!found.salt) found.salt = crypto.randomBytes(16).toString('hex');
-      found.passwordHash = await hashPinAsync(newPassword, found.salt);
-      const nextEmailPwEnc = encryptSensitiveText(newPassword, found.salt);
-      if (nextEmailPwEnc) found.adminPasswordEnc = nextEmailPwEnc;
-      users[idx] = found;
-      await writeStore('auth_users', USERS_FILE, users);
-      const currentTok = getBearerToken(req);
-      invalidateUserSessions(found.userId, currentTok);
-
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true, user: buildSafeAuthUser(found) }));
-    } catch (e) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
-    }
+  // ESKİ E-POSTA KODU İLE ŞİFRE DEĞİŞTİRME ROTALARI KALDIRILDI -> 410 UPGRADE_REQUIRED
+  if (
+    (url.pathname === '/api/auth/send-password-change-code' ||
+      url.pathname === '/api/auth/change-password-by-email') &&
+    req.method === 'POST'
+  ) {
+    res.writeHead(410, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify({ error: 'UPGRADE_REQUIRED' }));
   }
 
   if (url.pathname === '/api/auth/update-recovery' && req.method === 'POST') {
@@ -9231,4 +8776,5 @@ module.exports = {
   encryptRecoveryWord,
   decryptRecoveryWord,
   SUPERCELL_API_KEY,
+  isWeakPassword,
 };
