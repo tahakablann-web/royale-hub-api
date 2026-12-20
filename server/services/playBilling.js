@@ -106,14 +106,29 @@ async function fetchGoogleAccessToken(creds) {
   return data.access_token;
 }
 
+const V2_GRANT_STATES = new Set([
+  'SUBSCRIPTION_STATE_ACTIVE',
+  'SUBSCRIPTION_STATE_IN_GRACE_PERIOD',
+  'SUBSCRIPTION_STATE_CANCELED',
+]);
+
+const V2_REJECT_ERROR_BY_STATE = {
+  SUBSCRIPTION_STATE_PENDING: 'SUBSCRIPTION_PENDING',
+  SUBSCRIPTION_STATE_ON_HOLD: 'SUBSCRIPTION_ON_HOLD',
+  SUBSCRIPTION_STATE_PAUSED: 'SUBSCRIPTION_PAUSED',
+  SUBSCRIPTION_STATE_EXPIRED: 'SUBSCRIPTION_EXPIRED',
+};
+
 async function verifyPlaySubscriptionPurchase({
   packageName = DEFAULT_PACKAGE_NAME,
   productId,
   basePlanId = '',
   planType = '',
   purchaseToken,
+  credsOverride = null,
+  fetchImpl = fetch,
 } = {}) {
-  const creds = parseServiceAccountCredentials();
+  const creds = credsOverride || parseServiceAccountCredentials();
   if (!creds) {
     return {
       ok: false,
@@ -140,13 +155,11 @@ async function verifyPlaySubscriptionPurchase({
   }
 
   try {
-    const accessToken = await fetchGoogleAccessToken(creds);
+    const accessToken = credsOverride?.accessToken || (await fetchGoogleAccessToken(creds));
     const baseAppUrl =
       `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/` +
       `${encodeURIComponent(cleanPkg)}`;
-    const v1Endpoint =
-      `${baseAppUrl}/purchases/subscriptions/${encodeURIComponent(cleanProduct)}` +
-      `/tokens/${encodeURIComponent(cleanToken)}`;
+    const v2Endpoint = `${baseAppUrl}/purchases/subscriptionsv2/tokens/${encodeURIComponent(cleanToken)}`;
 
     let expiryMs = 0;
     let orderId = '';
@@ -156,41 +169,85 @@ async function verifyPlaySubscriptionPurchase({
     let verifiedProductId = cleanProduct;
     let verifiedBasePlanId = String(basePlanId || '').trim();
 
-    const res = await fetch(v1Endpoint, {
+    // Primary: Google Play Developer API subscriptionsv2
+    const v2Res = await fetchImpl(v2Endpoint, {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
-    if (res.ok) {
+    if (v2Res.ok) {
+      const subV2 = await v2Res.json();
+      const subState = String(subV2?.subscriptionState || '').trim().toUpperCase();
+      if (V2_REJECT_ERROR_BY_STATE[subState]) {
+        return {
+          ok: false,
+          status: 402,
+          error: V2_REJECT_ERROR_BY_STATE[subState],
+        };
+      }
+      if (!V2_GRANT_STATES.has(subState)) {
+        return {
+          ok: false,
+          status: 402,
+          error: 'SUBSCRIPTION_NOT_ACTIVE',
+        };
+      }
+      const lineItem = Array.isArray(subV2?.lineItems) ? subV2.lineItems[0] : null;
+      expiryMs = lineItem?.expiryTime ? new Date(lineItem.expiryTime).getTime() : 0;
+      orderId = String(subV2?.latestOrderId || '');
+      autoRenewing = Boolean(lineItem?.autoRenewingPlan?.autoRenewEnabled);
+      paymentState = subState;
+      verifiedProductId = String(lineItem?.productId || cleanProduct).trim();
+      verifiedBasePlanId = String(
+        lineItem?.offerDetails?.basePlanId || verifiedBasePlanId
+      ).trim();
+      if (!isAllowedProProductId(verifiedProductId)) {
+        return {
+          ok: false,
+          status: 400,
+          error: 'INVALID_PRODUCT_ID',
+        };
+      }
+      if (
+        verifiedProductId === 'royalehub_pro_monthly' &&
+        verifiedBasePlanId &&
+        !['monthly', 'yearly'].includes(verifiedBasePlanId.toLowerCase())
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          error: 'INVALID_BASE_PLAN_ID',
+        };
+      }
+      needsAck =
+        String(subV2?.acknowledgementState || '').toUpperCase() !==
+        'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED';
+    } else {
+      // Fallback: Google Play v1 subscriptions endpoint
+      const v1Endpoint =
+        `${baseAppUrl}/purchases/subscriptions/${encodeURIComponent(cleanProduct)}` +
+        `/tokens/${encodeURIComponent(cleanToken)}`;
+      const res = await fetchImpl(v1Endpoint, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status === 404 || res.status === 400 ? 400 : 502,
+          error: 'PLAY_PURCHASE_INVALID',
+        };
+      }
       const sub = await res.json();
+      if (sub?.paymentState === 0 || sub?.paymentState === '0') {
+        return {
+          ok: false,
+          status: 402,
+          error: 'SUBSCRIPTION_PENDING',
+        };
+      }
       expiryMs = Number(sub?.expiryTimeMillis || 0);
       orderId = String(sub?.orderId || '');
       autoRenewing = Boolean(sub?.autoRenewing);
       paymentState = sub?.paymentState ?? null;
       needsAck = Number(sub?.acknowledgementState || 0) !== 1;
-    } else {
-      const v2Endpoint = `${baseAppUrl}/purchases/subscriptionsv2/tokens/${encodeURIComponent(cleanToken)}`;
-      const v2Res = await fetch(v2Endpoint, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-      if (!v2Res.ok) {
-        return {
-          ok: false,
-          status: v2Res.status === 404 || v2Res.status === 400 ? 400 : 502,
-          error: 'PLAY_PURCHASE_INVALID',
-        };
-      }
-      const subV2 = await v2Res.json();
-      const lineItem = Array.isArray(subV2?.lineItems) ? subV2.lineItems[0] : null;
-      expiryMs = lineItem?.expiryTime ? new Date(lineItem.expiryTime).getTime() : 0;
-      orderId = String(subV2?.latestOrderId || '');
-      autoRenewing = Boolean(lineItem?.autoRenewingPlan?.autoRenewEnabled);
-      paymentState = subV2?.subscriptionState || null;
-      verifiedProductId = String(lineItem?.productId || cleanProduct).trim();
-      verifiedBasePlanId = String(
-        lineItem?.offerDetails?.basePlanId || verifiedBasePlanId
-      ).trim();
-      needsAck =
-        String(subV2?.acknowledgementState || '').toUpperCase() !==
-        'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED';
     }
 
     const active = Number.isFinite(expiryMs) && expiryMs > Date.now();
@@ -206,7 +263,7 @@ async function verifyPlaySubscriptionPurchase({
       const ackEndpoint =
         `${baseAppUrl}/purchases/subscriptions/${encodeURIComponent(verifiedProductId)}` +
         `/tokens/${encodeURIComponent(cleanToken)}:acknowledge`;
-      const ackRes = await fetch(ackEndpoint, {
+      const ackRes = await fetchImpl(ackEndpoint, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${accessToken}`,
