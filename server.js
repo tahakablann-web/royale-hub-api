@@ -4973,6 +4973,8 @@ const server = http.createServer(async (req, res) => {
         version: '8.0.0',
         persistentDb: CLOUD_STORE_ENABLED ? 'cloud' : 'local',
         recoveryEncryptionReady: Boolean(RECOVERY_KEY_SEED),
+        playBillingConfigured: isPlayBillingConfigured(),
+        rtdnConfigured: Boolean(String(process.env.GOOGLE_PLAY_RTDN_TOKEN || '').trim()),
         uptime: process.uptime(),
         onlineCount: getOnlineUsers().length,
       })
@@ -6233,23 +6235,30 @@ const server = http.createServer(async (req, res) => {
       const tokenHash = crypto.createHash('sha256').update(purchaseToken).digest('hex');
       const purchases = { ...readStore('billing_purchases', BILLING_PURCHASES_FILE, {}) };
       const existing = purchases[tokenHash];
+      const forceRefresh = Boolean(parsed.forceRefresh);
       if (existing) {
         if (existing.userId !== authUser.userId) {
           res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
           return res.end(JSON.stringify({ ok: false, error: 'PURCHASE_TOKEN_ALREADY_CLAIMED' }));
         }
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(
-          JSON.stringify({
-            ok: true,
-            idempotent: true,
-            isPro: hasProAccess(authUser),
-            proExpiresAt: authUser.proExpiresAt || existing.proExpiresAt || null,
-            productId: existing.productId || productId,
-            basePlanId: existing.basePlanId || basePlanId || null,
-            planType: existing.planType || planType || null,
-          })
-        );
+        const verifiedAtMs = existing.verifiedAt ? new Date(existing.verifiedAt).getTime() : 0;
+        const existingExpMs = existing.proExpiresAt ? new Date(existing.proExpiresAt).getTime() : 0;
+        const withinShortDedup = verifiedAtMs > 0 && Date.now() - verifiedAtMs < 30 * 1000;
+        const expiryFarEnough = existingExpMs > Date.now() + 24 * 60 * 60 * 1000;
+        if (!forceRefresh && withinShortDedup && expiryFarEnough) {
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(
+            JSON.stringify({
+              ok: true,
+              idempotent: true,
+              isPro: hasProAccess(authUser),
+              proExpiresAt: authUser.proExpiresAt || existing.proExpiresAt || null,
+              productId: existing.productId || productId,
+              basePlanId: existing.basePlanId || basePlanId || null,
+              planType: existing.planType || planType || null,
+            })
+          );
+        }
       }
 
       const verification = await verifyPlaySubscriptionPurchase({
@@ -6260,6 +6269,14 @@ const server = http.createServer(async (req, res) => {
         purchaseToken,
       });
       if (!verification.ok) {
+        if (existing && (verification.status === 402 || verification.status === 400)) {
+          const users = [...readStore('auth_users', USERS_FILE, [])];
+          const uIdx = users.findIndex((u) => u.userId === authUser.userId);
+          if (uIdx >= 0) {
+            users[uIdx] = { ...users[uIdx], isPro: false, proExpiresAt: null };
+            writeStore('auth_users', USERS_FILE, users);
+          }
+        }
         res.writeHead(verification.status || 400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ ok: false, error: verification.error }));
       }
