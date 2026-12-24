@@ -28,6 +28,33 @@ const {
   './server/services/playBilling',
   './playBilling',
 ]);
+const {
+  META_PAGE_SIZE,
+  buildMetaPool,
+  curateMetaPool,
+} = requireWithFallback([
+  './server/services/metaCuration',
+  './metaCuration',
+]);
+const {
+  applyTelemetryEvent,
+  buildAdminTelemetry,
+  deleteCrash,
+  setCrashStatus,
+  clearCrashes,
+} = requireWithFallback([
+  './server/services/telemetryStats',
+  './telemetryStats',
+]);
+const {
+  createNewsDesk,
+  buildCardUsage,
+  buildLiveItems,
+  sortArchive,
+} = requireWithFallback([
+  './server/services/newsDesk',
+  './newsDesk',
+]);
 
 function loadLocalEnvFile() {
   try {
@@ -72,9 +99,11 @@ const APP_VERSION_FILE = path.join(DATA_DIR, 'app-version.json');
 const APP_STORE_PACKAGE = 'com.royalehub.decksstats';
 const APP_VERSION_DEFAULTS = Object.freeze({
   platform: 'android',
-  latestVersionCode: 13,
+  latestVersionCode: 16,
   minSupportedVersionCode: 1,
   forceUpdate: false,
+  maintenanceMode: false,
+  maintenanceMessage: '',
 });
 
 function toPositiveInt(value) {
@@ -96,6 +125,8 @@ function sanitizeStoredAppVersion(raw) {
     latestVersionCode: latest,
     minSupportedVersionCode: min,
     forceUpdate: raw?.forceUpdate === true,
+    maintenanceMode: raw?.maintenanceMode === true,
+    maintenanceMessage: String(raw?.maintenanceMessage || '').trim().slice(0, 240),
     updatedAt: raw?.updatedAt || null,
   };
 }
@@ -113,6 +144,8 @@ function buildAppVersionResponse() {
     latestVersionCode: safe.latestVersionCode,
     minSupportedVersionCode: safe.minSupportedVersionCode,
     forceUpdate: safe.forceUpdate,
+    maintenanceMode: safe.maintenanceMode,
+    maintenanceMessage: safe.maintenanceMessage,
     storeUrl: `https://play.google.com/store/apps/details?id=${APP_STORE_PACKAGE}`,
     marketUrl: `market://details?id=${APP_STORE_PACKAGE}`,
     updatedAt: safe.updatedAt,
@@ -194,85 +227,6 @@ function findUserByTag(users, normalizedTag, excludeUserId = '') {
   );
 }
 
-const DEFAULT_NEWS_ITEMS = [
-  {
-    id: 'news-1',
-    source: 'admin',
-    sourceLang: 'tr',
-    category: 'announcement',
-    pinned: false,
-    tag: '📢 UYGULAMA DUYURUSU',
-    tagEn: '📢 APP ANNOUNCEMENT',
-    tagColor: '#FFB800',
-    publishedAt: '2026-12-10T14:30:00+03:00',
-    title: 'Royale HUB Meta Bülteni ve Akıllı Uyum Yenilikleri',
-    titleEn: 'Royale HUB Meta Bulletin & Smart Compatibility Upgrades',
-    summary:
-      'Royale HUB Editör Ekibi: Deste uyumluluk analizi, Meta Bülteni kategori görünümleri ve kart takip araçları mobil deneyim için güncellendi.',
-    summaryEn:
-      'Royale HUB Editorial Team: Deck compatibility checks, categorized Meta Bulletin views, and card tracking tools have been upgraded for mobile.',
-    fullContent:
-      'Royale HUB Editör Ekibi: Uygulama içi meta deneyimini daha hızlı ve okunaklı hale getiren son iyileştirmeler yayında.\n\n• Denge & Güncelleme, Sezon & Etkinlik, Uygulama Duyurusu ve Bakım kategorileri birbirinden ayrıştırıldı.\n• Desteni Paylaş ve Meta Desteler ekranlarındaki uyum eksikleri tek tip sade rozetlerle eşleştirildi.\n• Profil ve kupa yolu analizlerinde gereksiz istatistikler sadeleştirildi.',
-    fullContentEn:
-      'Royale HUB Editorial Team: Latest improvements making in-app meta tracking cleaner and faster are now live.\n\n• Balance, Season, App Announcement, and Maintenance categories now feature dedicated visual layouts.\n• Compatibility gap chips were unified across Meta Decks and Deck Share.\n• Profile and Trophy Road analytics were streamlined for mobile clarity.',
-    highlights: [],
-    highlightsEn: [],
-    actionTab: 'meta',
-    versionBadge: 'v1.0.7',
-    parserVersion: 9,
-  },
-  {
-    id: 'news-2',
-    source: 'supercell_blog',
-    sourceLang: 'tr',
-    category: 'balance',
-    pinned: false,
-    tag: '⚖️ DENGE & GÜNCELLEME',
-    tagEn: '⚖️ BALANCE & UPDATE',
-    tagColor: '#38BDF8',
-    publishedAt: '2026-12-08T10:51:41.563Z',
-    title: 'Aralık Denge Değişiklikleri',
-    titleEn: 'December Balance Changes',
-    summary:
-      'Royale HUB Meta Analizi: Bu yamada Balıkçı, Cellat ve P.E.K.K.A güçlendirilirken; Kahraman Buz Büyücüsü, Kahraman Valkür ve Savaş Koçu Evrimi zayıflatıldı.',
-    summaryEn:
-      'Royale HUB Meta Analysis: Fisherman, Executioner, and P.E.K.K.A receive buffs while Hero Ice Wizard, Hero Valkyrie, and Battle Ram Evolution are nerfed.',
-    fullContent:
-      'Royale HUB Meta Analizi: Ağır kontrol ve köprü baskısı kartları yeniden dengelenirken kupa yolu metasında Balıkçı ve P.E.K.K.A merkezli destelerin öne çıkması bekleniyor.\n\nZAYIFLATMALAR ⬇️\n\nKahraman Buz Büyücüsü\nKardan Adam Can Puanı: 266\u00A0→\u00A081\u00A0(-%69)\nKardan Adam Donma Süresi: 5\u00A0sn.\u00A0→\u00A04,5\u00A0sn.\u00A0(-%10)\n\nGÜÇLENDİRMELER ⬆️\n\nP.E.K.K.A\nHasar: 842\u00A0→\u00A0867\u00A0(+%3)\nCan Puanı: 3760\u00A0→\u00A03891\u00A0(+%3)\n\nBalıkçı\nVuruş Hızı: 1,3\u00A0sn.\u00A0→\u00A01,1\u00A0sn.\u00A0(-%15)\n\nYENİDEN DÜZENLEMELER 🔃\n\nDev İskelet\nGörüş Mesafesi: 5\u00A0→\u00A05,5\u00A0kare\u00A0(+%10)',
-    fullContentEn:
-      'Royale HUB Meta Analysis: Control and bridge pressure cards are rebalanced as Fisherman and P.E.K.K.A decks gain momentum in Trophy Road.\n\nNERFS ⬇️\n\nHero Ice Wizard\nSnowman Hitpoints: 266\u00A0→\u00A081\u00A0(-69%)\nSnowman Freeze Duration: 5s\u00A0→\u00A04.5s\u00A0(-10%)\n\nBUFFS ⬆️\n\nP.E.K.K.A\nDamage: 842\u00A0→\u00A0867\u00A0(+3%)\nHitpoints: 3760\u00A0→\u00A03891\u00A0(+3%)\n\nFisherman\nHit Speed: 1.3s\u00A0→\u00A01.1s\u00A0(-15%)\n\nREWORKS 🔃\n\nGiant Skeleton\nSight Range: 5\u00A0→\u00A05.5\u00A0tiles\u00A0(+10%)',
-    highlights: [],
-    highlightsEn: [],
-    mentionedCardIds: [26000061, 26000004, 26000023, 26000020],
-    parserVersion: 9,
-  },
-  {
-    id: 'news-3',
-    source: 'supercell_blog',
-    sourceLang: 'tr',
-    category: 'season',
-    pinned: false,
-    tag: '🏆 SEZON & ETKİNLİK',
-    tagEn: '🏆 SEASON & EVENT',
-    tagColor: '#D946EF',
-    publishedAt: '2026-12-01T09:08:42.589Z',
-    title: 'Yeni Sezon: Kış Ruhu & Özel Mücadele Takvimi',
-    titleEn: 'New Season: Winter Spirit & Challenge Schedule',
-    summary:
-      'Royale HUB Editör Ekibi: Yeni sezonla birlikte Barbar Kral, Okçu Kraliçe Evrimi ve ay boyunca sürecek özel mücadele takvimi duyuruldu.',
-    summaryEn:
-      'Royale HUB Editorial Team: The new season introduces Barbarian King, Archer Queen Evolution, and rotating limited-time challenges.',
-    fullContent:
-      'Royale HUB Editör Ekibi: Yeni sezonda öne çıkan yeni kartlar, evrim ayrıntıları ve mücadele takvimi özetlenmiştir.\n\nYeni Kart\n\nBarbar Kral\nYetenek: Eldiven Yakalayışı\n\nYeni Evrim\n\nOkçu Kraliçe Evrimi\nDöngü: 1\n\nMücadele Takvimi\n\n• C.H.A.O.S Çekilişi: 7 – 21 Aralık\n• C.H.A.O.S Efsaneleri: 21 Aralık – 4 Ocak',
-    fullContentEn:
-      'Royale HUB Editorial Team: Key highlights, new card/evolution details, and event dates for the upcoming season.\n\nNew Card\n\nBarbarian King\nAbility: Gauntlet Grab\n\nNew Evolution\n\nArcher Queen Evolution\nCycles: 1\n\nChallenge Schedule\n\n• C.H.A.O.S Draft: December 7th – 21st\n• Legends of C.H.A.O.S: December 21st – January 4th',
-    highlights: [],
-    highlightsEn: [],
-    mentionedCardIds: [26000072, 26000010, 26000084],
-    parserVersion: 9,
-  },
-];
-
 function hasProAccess(userObj) {
   if (!userObj || !userObj.isPro) return false;
   if (!userObj.proExpiresAt) return true;
@@ -316,9 +270,22 @@ const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
 const CLOUD_STORE_ENABLED = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
 const memoryStoreCache = {};
 
+const UPSTASH_TIMEOUT_MS = 8000;
+
 function upstashCommand(cmdArgs) {
   return new Promise((resolve) => {
     if (!CLOUD_STORE_ENABLED) return resolve(null);
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => {
+      controller.abort();
+      finish(null);
+    }, UPSTASH_TIMEOUT_MS);
     try {
       const target = new URL(UPSTASH_URL);
       const postData = JSON.stringify(cmdArgs);
@@ -326,6 +293,7 @@ function upstashCommand(cmdArgs) {
         hostname: target.hostname,
         path: target.pathname === '/' ? '' : target.pathname,
         method: 'POST',
+        signal: controller.signal,
         headers: {
           Authorization: `Bearer ${UPSTASH_TOKEN}`,
           'Content-Type': 'application/json',
@@ -333,21 +301,28 @@ function upstashCommand(cmdArgs) {
         },
       };
       const req = https.request(opts, (res) => {
+        // Türkçe harfler iki parçaya bölünüp bozulmasın diye veri UTF-8 olarak okunur.
+        res.setEncoding('utf8');
         let raw = '';
         res.on('data', (c) => (raw += c));
         res.on('end', () => {
+          clearTimeout(timeoutId);
           try {
-            resolve(JSON.parse(raw));
+            finish(JSON.parse(raw));
           } catch (e) {
-            resolve(null);
+            finish(null);
           }
         });
       });
-      req.on('error', () => resolve(null));
+      req.on('error', () => {
+        clearTimeout(timeoutId);
+        finish(null);
+      });
       req.write(postData);
       req.end();
     } catch (e) {
-      resolve(null);
+      clearTimeout(timeoutId);
+      finish(null);
     }
   });
 }
@@ -656,8 +631,7 @@ function writeStore(storeKey, filePath, data) {
 }
 
 const NEWS_SCHEMA_VERSION = 9;
-const NEWS_VERSION_FILE = path.join(DATA_DIR, 'news-version.json');
-const CLASH_BLOG_URL = 'https://supercell.com/en/games/clashroyale/blog/';
+const NEWS_DESK_FILE = path.join(DATA_DIR, 'news-desk.json');
 const NEWS_SYNC_INTERVAL_MS = 25 * 60 * 1000;
 const NEWS_CATEGORY_META = {
   announcement: {
@@ -770,57 +744,6 @@ function getLocalizedCategoryTag(categoryKey, targetLang = 'en', fallbackTag = '
   return normLang === 'tr' ? NEWS_CATEGORY_META[cat].tagTr : NEWS_CATEGORY_META[cat].tagEn || fallbackTag;
 }
 
-function sortNewsArchive(list) {
-  if (!Array.isArray(list)) return [];
-  return [...list].sort((a, b) => {
-    const pinDiff = (b?.pinned ? 1 : 0) - (a?.pinned ? 1 : 0);
-    if (pinDiff !== 0) return pinDiff;
-    const ta = new Date(a?.publishedAt || 0).getTime();
-    const tb = new Date(b?.publishedAt || 0).getTime();
-    const safeA = Number.isFinite(ta) ? ta : 0;
-    const safeB = Number.isFinite(tb) ? tb : 0;
-    return safeB - safeA;
-  });
-}
-
-function htmlToCleanNewsText(raw) {
-  if (!raw) return '';
-  let text = String(raw);
-  // Decode common HTML entities first or after tag normalization
-  text = text
-    .replace(/\r\n/g, '\n')
-    // Block-level openings/closings become clean paragraph/line breaks
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/li>/gi, '\n')
-    .replace(/<li[^>]*>/gi, '• ')
-    .replace(/<\/(?:p|div|h[1-6]|blockquote|ul|ol|section|article)>/gi, '\n\n')
-    .replace(/<(?:p|div|h[1-6]|blockquote|ul|ol|section|article)(?:\s[^>]*)?>/gi, '')
-    // Inline tags MUST stay inline and NEVER insert newlines
-    .replace(/<\/?(?:strong|em|b|i|u|s|span|a|code|small|mark|label|sub|sup)(?:\s[^>]*)?>/gi, '')
-    // Any other remaining HTML tag also strips inline without forcing a newline
-    .replace(/<[^>]+>/g, '');
-
-  text = text
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&rsquo;|&lsquo;/gi, "'")
-    .replace(/&rdquo;|&ldquo;/gi, '"')
-    .replace(/&ndash;/gi, '–')
-    .replace(/&mdash;/gi, '—')
-    .replace(/&rarr;/gi, '→');
-
-  return text
-    .split('\n')
-    .map((line) => line.replace(/[ \t]{2,}/g, ' ').trim())
-    .join('\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
-
 function formatNewsStatSpacing(text) {
   let s = String(text || '');
   if (!s) return '';
@@ -842,59 +765,10 @@ function formatNewsStatSpacing(text) {
   return s;
 }
 
-function extractRichTextNodes(node) {
-  if (!node) return '';
-  if (Array.isArray(node)) {
-    return node.map((child) => extractRichTextNodes(child)).join('');
-  }
-  if (node.nodeType === 'text') {
-    const val = String(node.value || '');
-    return /<[^>]+>/.test(val) ? htmlToCleanNewsText(val) : val;
-  }
-  const inner = Array.isArray(node.content)
-    ? node.content.map((child) => extractRichTextNodes(child)).join('')
-    : '';
-  const type = String(node.nodeType || '');
-  if (type === 'list-item') {
-    const clean = inner.replace(/\n+/g, ' ').replace(/[ \t]{2,}/g, ' ').trim();
-    return clean ? `• ${clean}\n` : '';
-  }
-  if (
-    type === 'paragraph' ||
-    type.startsWith('heading-') ||
-    type === 'blockquote' ||
-    type === 'unordered-list' ||
-    type === 'ordered-list'
-  ) {
-    const clean = inner.replace(/[ \t]{2,}/g, ' ').trim();
-    return clean ? `${clean}\n\n` : '';
-  }
-  // Inline nodes (hyperlink, asset-hyperlink, embedded-entry-inline, etc.) stay inline
-  return inner;
-}
-
-function extractMentionedCardIds(rawText, priorityTitles = []) {
+function extractMentionedCardIds(rawText) {
   const found = [];
   const seen = new Set();
-  const tryMatch = (candidate) => {
-    const clean = String(candidate || '')
-      .replace(/^(?:hero|evolved|evolution)\s+/i, '')
-      .replace(/\s+(?:evolution|hero)$/i, '')
-      .trim();
-    if (!clean) return;
-    const slug = normalizeCardSlugKey(clean);
-    const card = LOCAL_CARD_BY_SLUG.get(slug) || LOCAL_CARD_BY_SLUG.get(slug.replace(/_/g, ''));
-    if (card && card.id && !seen.has(Number(card.id))) {
-      seen.add(Number(card.id));
-      found.push(Number(card.id));
-    }
-  };
-
-  for (const t of Array.isArray(priorityTitles) ? priorityTitles : []) {
-    if (found.length >= 4) break;
-    tryMatch(t);
-  }
-  if (found.length < 4 && rawText) {
+  if (rawText) {
     const hay = ` ${String(rawText).toLowerCase()} `;
     for (const card of LOCAL_CARD_BY_ID.values()) {
       if (found.length >= 4) break;
@@ -908,54 +782,6 @@ function extractMentionedCardIds(rawText, priorityTitles = []) {
     }
   }
   return found.slice(0, 4);
-}
-
-function isOfficialSignoffOrBoilerplate(text) {
-  const s = String(text || '').trim();
-  if (!s) return true;
-  if (/see you in the arena/i.test(s)) return true;
-  if (/the clash royale team/i.test(s)) return true;
-  if (/clash royale team/i.test(s) && s.length < 70) return true;
-  if (/arena'?da görüşürüz/i.test(s)) return true;
-  if (/clash royale takımı/i.test(s)) return true;
-  if (/keep rulin['’]? and merge on/i.test(s)) return true;
-  if (/yönetmeye devam et ve birleşmeye/i.test(s)) return true;
-  if (/^and this is just the beginning\./i.test(s)) return true;
-  if (/share your feedback on discord/i.test(s)) return true;
-  if (/^remember!\s*cards are scaled/i.test(s)) return true;
-  return false;
-}
-
-function rewriteEditorialVoiceSentence(rawText, rawTitle, category) {
-  let clean = String(rawText || '').replace(/\s+/g, ' ').trim();
-  if (!clean || isOfficialSignoffOrBoilerplate(clean)) return '';
-  // Remove promotional 1st-person hype openings
-  clean = clean
-    .replace(/\bwe(?:['’]re|\s+are)\s+taking\b/gi, 'This season brings')
-    .replace(/\bwe\s+will\s+be\s+ending\b/gi, 'Support will end')
-    .replace(/\bwe\s+hope\s+to\s+bring\b/gi, 'This update introduces')
-    .replace(/\bwe\s+want\s+to\s+hear\b/gi, 'Players can share feedback on')
-    .replace(/\bwe\s+recommend\b/gi, 'Players are advised to')
-    .replace(/grab your pancakes[^.!?]*[.!?]?/gi, '')
-    .replace(/here[’']?s everything you need to know[^:]*:\s*/gi, '')
-    .trim();
-  if (!clean) return '';
-  if (category === 'maintenance') {
-    return `Royale HUB Technical Bulletin: ${clean}`;
-  }
-  if (category === 'announcement') {
-    return `Royale HUB Editorial Team: ${clean}`;
-  }
-  return `Royale HUB Meta Bulletin: ${clean}`;
-}
-
-function isObjectiveStatLine(line) {
-  const s = String(line || '').trim();
-  if (!s) return false;
-  if (/[→←]/.test(s)) return true;
-  if (/:\s*[\d+-]/.test(s) && s.length <= 120) return true;
-  if (/\([+-]?\d+%?\)/.test(s) && s.length <= 120) return true;
-  return false;
 }
 
 function parsePercentageTokens(lines = []) {
@@ -1008,11 +834,6 @@ function extractNewsStructuredMeta(fullText, category, highlights = [], title = 
     }
 
     const totalStructured = nerfs.length + buffs.length + reworks.length;
-    const focusWin = buffs[0]?.title || meta?.buffedNames?.[0] || '';
-    const focusNerf = nerfs[0]?.title || meta?.nerfedNames?.[0] || '';
-    const metaAdviceEn = focusWin && focusNerf
-      ? `Cards like ${focusWin} gain value after this update, while decks heavily reliant on ${focusNerf} may need adjustments.`
-      : 'Check top-performing decks on Trophy Road that pair smoothly with the latest card adjustments.';
 
     return {
       kind: 'balance',
@@ -1025,7 +846,7 @@ function extractNewsStructuredMeta(fullText, category, highlights = [], title = 
       nerfs: nerfs.slice(0, 14),
       reworks: reworks.slice(0, 10),
       hasStructuredCards: totalStructured > 0,
-      metaAdvice: metaAdviceEn,
+      metaAdvice: '',
     };
   }
 
@@ -1114,156 +935,9 @@ function extractNewsStructuredMeta(fullText, category, highlights = [], title = 
   const verMatch = `${title} ${text}`.match(/\bv?\d+\.\d+\.\d+\b/i);
   return {
     kind: 'announcement',
-    versionBadge: meta?.versionBadge || (verMatch ? verMatch[0] : 'v1.0.7'),
+    versionBadge: meta?.versionBadge || (verMatch ? verMatch[0] : ''),
     actionTab: meta?.actionTab || 'meta',
     bullets: bullets.slice(0, 6),
-  };
-}
-
-function extractSupercellArticleContent(pageProps, listArticle = {}) {
-  const sections = [];
-  const highlights = [];
-  const priorityCardTitles = [];
-  const blocks = Array.isArray(pageProps?.bodyCollection) ? pageProps.bodyCollection : [];
-
-  const rawTitle = String(pageProps?.title || listArticle?.title || '').trim();
-  const isBalanceLike =
-    blocks.some((b) => b?.__typename === 'FeatureBlock') ||
-    /(balance|nerf|buff|patch)/i.test(rawTitle);
-
-  let currentTone = 'neutral';
-  const buffedNames = [];
-  const nerfedNames = [];
-  const reworkedNames = [];
-
-  for (const blk of blocks) {
-    if (!blk || typeof blk !== 'object') continue;
-    const bTitle = String(blk.title || '').trim();
-    if (blk.__typename === 'FeatureBlock') {
-      const fText = extractRichTextNodes(blk.featureText?.json).trim();
-      const rawLines = fText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      const statLines = isBalanceLike ? rawLines.filter((l) => isObjectiveStatLine(l)) : rawLines;
-      const usedLines = statLines.length > 0 ? statLines : rawLines.slice(0, 2);
-      if (bTitle) {
-        priorityCardTitles.push(bTitle);
-        if (currentTone === 'buff' && !buffedNames.includes(bTitle)) buffedNames.push(bTitle);
-        else if (currentTone === 'nerf' && !nerfedNames.includes(bTitle)) nerfedNames.push(bTitle);
-        else if (currentTone === 'rework' && !reworkedNames.includes(bTitle)) reworkedNames.push(bTitle);
-      }
-      if (bTitle && usedLines.length > 0) {
-        sections.push(`${bTitle}\n${usedLines.join('\n')}`);
-        if (highlights.length < 6) {
-          highlights.push(`• ${bTitle}: ${usedLines[0]}`);
-        }
-      } else if (bTitle) {
-        sections.push(bTitle);
-        if (highlights.length < 6) highlights.push(`• ${bTitle}`);
-      } else if (usedLines.length > 0) {
-        sections.push(usedLines.join('\n'));
-      }
-    } else {
-      const tText = extractRichTextNodes(blk.text?.json).trim();
-      const filteredParas = tText
-        .split(/\n{2,}/)
-        .map((p) => p.trim())
-        .filter((p) => p && !isOfficialSignoffOrBoilerplate(p));
-
-      for (const p of filteredParas) {
-        if (/^(nerfs?|zayıflatmalar)/i.test(p)) currentTone = 'nerf';
-        else if (/^(buffs?|güçlendirmeler)/i.test(p)) currentTone = 'buff';
-        else if (/^(reworks?|yenilemeler|yeniden düzenlemeler)/i.test(p)) currentTone = 'rework';
-      }
-
-      if (isBalanceLike) {
-        const objectiveOnly = filteredParas.filter(
-          (p) =>
-            p.length <= 58 ||
-            p.startsWith('• ') ||
-            /(⬇️|⬆️|🔃|NERFS|BUFFS|REWORKS|Balance Update)/i.test(p) ||
-            isObjectiveStatLine(p)
-        );
-        const combined = [bTitle, ...objectiveOnly].filter(Boolean).join('\n\n').trim();
-        if (combined) sections.push(combined);
-      } else {
-        const conciseParas = filteredParas.slice(0, 5);
-        const combined = [bTitle, ...conciseParas].filter(Boolean).join('\n\n').trim();
-        if (combined) {
-          sections.push(combined);
-          if (highlights.length < 4) {
-            const firstBullet = conciseParas.find((p) => p.startsWith('• ')) || conciseParas[0] || '';
-            if (firstBullet && firstBullet.length <= 140) {
-              highlights.push(firstBullet.startsWith('• ') ? firstBullet : `• ${firstBullet}`);
-            }
-          }
-        }
-      }
-    }
-  }
-
-  const detectedCat = normalizeNewsCategory('', listArticle?.category || '', rawTitle, listArticle?.linkUrl || '');
-  let editorialLead = '';
-  if (isBalanceLike && (buffedNames.length > 0 || nerfedNames.length > 0 || reworkedNames.length > 0)) {
-    const parts = [];
-    if (buffedNames.length > 0) {
-      parts.push(`${buffedNames.slice(0, 3).join(', ')} are buffed`);
-    }
-    if (nerfedNames.length > 0) {
-      parts.push(`${nerfedNames.slice(0, 3).join(', ')} are nerfed`);
-    }
-    if (reworkedNames.length > 0) {
-      parts.push(`${reworkedNames.slice(0, 2).join(', ')} receive reworks`);
-    }
-    const focusCard = buffedNames[0] || nerfedNames[0] || priorityCardTitles[0] || 'key meta cards';
-    editorialLead = `Royale HUB Meta Analysis: In this patch, ${parts.join(' while ')}. Decks built around ${focusCard} are expected to gain prominence in Trophy Road meta.`;
-  } else {
-    const cleanLead = String(
-      pageProps?.openGraph?.description || listArticle?.descriptionForNewsArchive || ''
-    )
-      .replace(/\s+/g, ' ')
-      .trim();
-    const rewrittenLead = rewriteEditorialVoiceSentence(cleanLead, rawTitle, detectedCat);
-    editorialLead =
-      rewrittenLead ||
-      (detectedCat === 'maintenance'
-        ? `Royale HUB Technical Bulletin: ${rawTitle} — server status, supported systems, and player steps are summarized below.`
-        : `Royale HUB Editorial Team: ${rawTitle} — key seasonal highlights, new content, and schedule details summarized below.`);
-  }
-
-  const bodyWithEditorial = [editorialLead, ...sections].filter(Boolean).join('\n\n');
-  const fullContent = formatNewsStatSpacing(
-    bodyWithEditorial
-      .replace(/\n{3,}/g, '\n\n')
-      .trim()
-      .slice(0, 6500)
-  );
-
-  const summary = formatNewsStatSpacing(
-    editorialLead.length <= 260
-      ? editorialLead
-      : `${editorialLead.slice(0, 250).replace(/\s+\S*$/, '').trim()}...`
-  );
-
-  const imageUrl =
-    listArticle?.thumbnail?.imgUrl ||
-    pageProps?.openGraph?.image ||
-    pageProps?.hero ||
-    '';
-  const mentionedCardIds = extractMentionedCardIds(
-    `${rawTitle}\n${fullContent}`,
-    priorityCardTitles
-  );
-
-  return {
-    fullContent: fullContent || summary,
-    summary,
-    highlights: highlights.slice(0, 6).map((h) => formatNewsStatSpacing(h)),
-    mentionedCardIds,
-    buffedNames,
-    nerfedNames,
-    reworkedNames,
-    imageUrl: typeof imageUrl === 'string' && /^https?:\/\//i.test(imageUrl) ? imageUrl : '',
-    publishedAt: pageProps?.publishDate || listArticle?.publishDate || new Date().toISOString(),
-    title: rawTitle,
   };
 }
 
@@ -1271,7 +945,7 @@ function mapTranslateTargetLang(langCode) {
   const raw = String(langCode || 'en').trim();
   const lower = raw.toLowerCase();
   if (lower === 'zh-cn' || lower === 'zh-hans' || lower === 'zh') return 'zh-CN';
-  if (lower === 'zh-tw' || lower === 'zh-hant') return 'zh-TW';
+  if (lower === 'zh-tw' || lower === 'zh-hant' || lower === 'zt') return 'zh-TW';
   if (lower === 'iw' || lower === 'he') return 'iw';
   return lower.split('-')[0] || 'en';
 }
@@ -1597,187 +1271,151 @@ async function translateNewsItemToLang(item, targetLang) {
   return true;
 }
 
-let newsSyncInFlight = null;
-let lastOfficialNewsSyncAt = 0;
+// Haber masası (server/services/newsDesk.js): Supercell haberlerini kendi kendine bulur, çıkarır ve günceller.
+const readNewsArchive = () => {
+  const list = readStore('remote_news', NEWS_FILE, []);
+  return Array.isArray(list) ? list : [];
+};
 
-async function syncOfficialClashRoyaleNews({ force = false, prewarmLangs = ['tr'] } = {}) {
-  const nowMs = Date.now();
-  if (!force && lastOfficialNewsSyncAt > 0 && nowMs - lastOfficialNewsSyncAt < NEWS_SYNC_INTERVAL_MS - 30000) {
-    return readStore('remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS);
+const newsDesk = createNewsDesk({
+  fetchText: async (pageUrl) => {
+    const pageRes = await fetch(pageUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; RoyaleHUB/8.0)' },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!pageRes.ok) throw new Error(`BLOG_HTTP_${pageRes.status}`);
+    return pageRes.text();
+  },
+  translate: (text, lang) => translatePlainText(text, lang, 'en', { lineByLine: true }),
+  findCard: (nameEn) => {
+    const slug = normalizeCardSlugKey(nameEn);
+    const local = LOCAL_CARD_BY_SLUG.get(slug) || LOCAL_CARD_BY_SLUG.get(slug.replace(/_/g, ''));
+    if (local) return local;
+    // Uygulamanın kart listesinde henüz olmayan yeni kart, oyunun resmi listesinden bulunur.
+    const official = (cachedCards?.items || []).find((c) => normalizeCardSlugKey(c?.name) === slug);
+    return official ? { id: official.id, name: official.name, nameEn: official.name } : null;
+  },
+  loadArchive: readNewsArchive,
+  saveArchive: (list) => writeStore('remote_news', NEWS_FILE, list),
+  loadState: () => readStore('news_desk', NEWS_DESK_FILE, {}),
+  saveState: (state) => writeStore('news_desk', NEWS_DESK_FILE, state),
+  log: logServerNonFatal,
+});
+
+const withinMs = (promise, ms) =>
+  Promise.race([promise, new Promise((resolve) => setTimeout(resolve, ms))]);
+
+// Küresel turnuva ve mücadeleler arşive yazılmaz; süresi dolan listeden kendiliğinden düşer.
+let liveNewsItems = [];
+
+async function refreshNews({ force = false } = {}) {
+  // Kaynak kapalıyken gelen her istek yeni deneme başlatmasın.
+  if (Date.now() - newsDesk.lastTryAt() < (force ? 30 * 1000 : 5 * 60 * 1000)) return;
+  const readLive = (endpoint) => fetchFromSupercell(endpoint, SUPERCELL_API_KEY).catch(() => null);
+  const [, tournaments, challenges] = await Promise.all([
+    newsDesk.sync({ langs: ['tr'] }),
+    SUPERCELL_API_KEY ? readLive('/globaltournaments') : null,
+    SUPERCELL_API_KEY ? readLive('/challenges') : null,
+  ]);
+  liveNewsItems = buildLiveItems({
+    tournaments: Array.isArray(tournaments?.data?.items) ? tournaments.data.items : [],
+    challenges: Array.isArray(challenges?.data) ? challenges.data : [],
+  });
+}
+
+// İstenen dilde eksik çeviri varsa tamamlar: Supercell haberleri haber masasında, yöneticinin duyuruları burada.
+const ownNewsTriedAt = new Map();
+
+async function prepareNewsLang(lang) {
+  await newsDesk.prepareLang(lang);
+  if (Date.now() - (ownNewsTriedAt.get(lang) || 0) < 10 * 60 * 1000) return;
+  ownNewsTriedAt.set(lang, Date.now());
+  const own = readNewsArchive()
+    .filter((n) => n?.title && !n.facts && !String(n.id).startsWith('sc-blog-'))
+    .map((n) => ({ ...n, translations: { ...n.translations } }));
+  const changed = [];
+  for (const item of own) {
+    if (await translateNewsItemToLang(item, lang)) changed.push(item);
   }
-  if (newsSyncInFlight) return newsSyncInFlight;
+  if (changed.length === 0) return;
+  const byId = new Map(changed.map((n) => [n.id, n]));
+  await writeStore(
+    'remote_news',
+    NEWS_FILE,
+    readNewsArchive().map((n) => (byId.has(n?.id) ? { ...byId.get(n.id), pinned: Boolean(n.pinned) } : n))
+  );
+}
 
-  newsSyncInFlight = (async () => {
-    try {
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
-      let html = '';
-      try {
-        const res = await fetch(CLASH_BLOG_URL, {
-          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; RoyaleHUB/8.0)' },
-          ...(controller ? { signal: controller.signal } : {}),
-        });
-        if (!res.ok) throw new Error(`BLOG_HTTP_${res.status}`);
-        html = await res.text();
-      } finally {
-        if (timer) clearTimeout(timer);
-      }
+function localizeSupercellNews(item, lang) {
+  const view = newsDesk.render(item, lang);
+  return {
+    id: item.id,
+    source: item.source,
+    sourceLang: item.sourceLang,
+    category: item.category,
+    coverTheme: item.category,
+    pinned: Boolean(item.pinned),
+    tag: getLocalizedCategoryTag(item.category, lang),
+    tagColor: (NEWS_CATEGORY_META[item.category] || NEWS_CATEGORY_META.season).color,
+    publishedAt: item.publishedAt,
+    updatedAt: item.updatedAt || '',
+    endsAt: item.endsAt || '',
+    mentionedCardIds: [
+      ...new Set([...view.facts.batches.flatMap((b) => b.cards), ...view.facts.newCards].map((c) => c.id).filter(Boolean)),
+    ].slice(0, 4),
+    imageUrl: '',
+    sourceUrl: item.sourceUrl,
+    ...view,
+  };
+}
 
-      const nextDataMatch = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
-      if (!nextDataMatch) throw new Error('BLOG_NEXT_DATA_MISSING');
-      const nextJson = JSON.parse(nextDataMatch[1]);
-      const rawArticles = nextJson?.props?.pageProps?.articles;
-      if (!Array.isArray(rawArticles) || rawArticles.length === 0) {
-        throw new Error('BLOG_ARTICLES_EMPTY');
-      }
+function localizeOwnNews(item, lang) {
+  const cat = normalizeNewsCategory(item.category, item.tag, item.title, item.sourceUrl || '');
+  const sameLang = lang === String(item.sourceLang || 'en').toLowerCase();
+  const saved = sameLang ? null : item.translations?.[lang];
+  const pick = (field) =>
+    polishNewsTranslation(saved?.[field] || (lang === 'en' && item[`${field}En`]) || item[field] || '', lang);
+  const title = pick('title');
+  const summary = pick('summary');
+  const fullContent = pick('fullContent') || summary;
+  const { translations: _translations, ...rest } = item;
+  return {
+    ...rest,
+    category: cat,
+    coverTheme: item.coverTheme || cat,
+    mentionedCardIds: item.mentionedCardIds?.length > 0 ? item.mentionedCardIds : extractMentionedCardIds(`${title}\n${fullContent}`),
+    pinned: Boolean(item.pinned),
+    tag: sameLang && item.isAdmin && item.tag ? item.tag : getLocalizedCategoryTag(cat, lang, item.tagEn || item.tag),
+    tagColor: item.tagColor || NEWS_CATEGORY_META[cat].color,
+    title,
+    summary,
+    fullContent,
+    highlights: [],
+    editorialMeta: extractNewsStructuredMeta(fullContent, cat, [], title, {
+      versionBadge: item.versionBadge,
+      actionTab: item.actionTab,
+    }),
+    imageUrl: '',
+    sourceUrl: item.sourceUrl || '',
+  };
+}
 
-      const existingArchive = readStore('remote_news', NEWS_FILE, []);
-      const existingById = new Map(
-        (Array.isArray(existingArchive) ? existingArchive : [])
-          .filter((item) => item && item.id)
-          .map((item) => [String(item.id), item])
-      );
+// Yalnızca uygulamanın dilleri; uydurma dil kodu çeviri servisini ve veritabanını doldurmasın.
+const NEWS_LANGS = new Set(
+  'tr en es pt de fr ru it ja ko ar zh zt no fa fi pl nl id hi vi th uk cs ro hu el sv ms'.split(' ')
+);
+const resolveNewsLang = (raw) => {
+  const lang = String(raw || 'tr').trim().toLowerCase();
+  return NEWS_LANGS.has(lang) ? lang : 'en';
+};
 
-      const topArticles = rawArticles.slice(0, 10);
-      const fetchedOfficial = [];
-
-      for (let i = 0; i < topArticles.length; i += 3) {
-        const chunk = topArticles.slice(i, i + 3);
-        const batchResults = await Promise.all(
-          chunk.map(async (art) => {
-            const linkPath = String(art?.linkUrl || '').trim();
-            if (!linkPath) return null;
-            const slugParts = linkPath.split('/').filter(Boolean);
-            const slug = slugParts.slice(-2).join('-') || slugParts[slugParts.length - 1] || `art-${i}`;
-            const id = `sc-blog-${slug.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 72)}`;
-            const existing = existingById.get(id);
-            const sourceUrl = linkPath.startsWith('http') ? linkPath : `https://supercell.com${linkPath}`;
-
-            if (
-              !force &&
-              existing &&
-              Number(existing.parserVersion || 0) >= NEWS_SCHEMA_VERSION &&
-              existing.fullContent &&
-              existing.imageUrl &&
-              existing.publishedAt === art.publishDate
-            ) {
-              return existing;
-            }
-
-            let parsedDetail = null;
-            const artCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-            const artTimer = artCtrl ? setTimeout(() => artCtrl.abort(), 8000) : null;
-            try {
-              const artRes = await fetch(sourceUrl, {
-                headers: { 'User-Agent': 'Mozilla/5.0 (compatible; RoyaleHUB/8.0)' },
-                ...(artCtrl ? { signal: artCtrl.signal } : {}),
-              });
-              if (artRes.ok) {
-                const artHtml = await artRes.text();
-                const artMatch = artHtml.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
-                if (artMatch) {
-                  const artJson = JSON.parse(artMatch[1]);
-                  parsedDetail = extractSupercellArticleContent(artJson?.props?.pageProps, art);
-                }
-              }
-            } catch (e) {
-              logServerNonFatal('news-article', e);
-            } finally {
-              if (artTimer) clearTimeout(artTimer);
-            }
-
-            const title = parsedDetail?.title || String(art?.title || '').trim();
-            if (!title) return null;
-            const cat = normalizeNewsCategory('', art?.category || '', title, linkPath);
-            const catMeta = NEWS_CATEGORY_META[cat] || NEWS_CATEGORY_META.season;
-            const summary =
-              parsedDetail?.summary ||
-              String(art?.descriptionForNewsArchive || title).trim();
-            const fullContent = parsedDetail?.fullContent || summary;
-            const imageUrl =
-              parsedDetail?.imageUrl ||
-              (typeof art?.thumbnail?.imgUrl === 'string' ? art.thumbnail.imgUrl : '');
-            const publishedAt = parsedDetail?.publishedAt || art?.publishDate || new Date().toISOString();
-
-            return {
-              id,
-              source: 'supercell_blog',
-              sourceLang: 'en',
-              category: cat,
-              pinned: Boolean(existing?.pinned),
-              tag: catMeta.tagTr,
-              tagEn: catMeta.tagEn,
-              tagColor: catMeta.color,
-              publishedAt,
-              title,
-              titleEn: title,
-              summary,
-              summaryEn: summary,
-              fullContent,
-              fullContentEn: fullContent,
-              highlights: parsedDetail?.highlights || [],
-              highlightsEn: parsedDetail?.highlights || [],
-              mentionedCardIds: parsedDetail?.mentionedCardIds || [],
-              coverTheme: cat,
-              parserVersion: NEWS_SCHEMA_VERSION,
-              imageUrl,
-              sourceUrl,
-              translations:
-                Number(existing?.parserVersion || 0) >= NEWS_SCHEMA_VERSION
-                  ? existing?.translations || {}
-                  : {},
-            };
-          })
-        );
-        for (const item of batchResults) {
-          if (item) fetchedOfficial.push(item);
-        }
-      }
-
-      if (fetchedOfficial.length > 0) {
-        for (const preLang of prewarmLangs) {
-          if (!preLang || preLang === 'en') continue;
-          const untranslated = fetchedOfficial
-            .filter(
-              (it) =>
-                !it.translations?.[preLang]?.title ||
-                Number(it.translations?.[preLang]?.parserVersion || 0) < NEWS_SCHEMA_VERSION
-            )
-            .slice(0, 6);
-          for (let j = 0; j < untranslated.length; j += 3) {
-            await Promise.all(
-              untranslated.slice(j, j + 3).map((it) => translateNewsItemToLang(it, preLang))
-            );
-          }
-        }
-
-        const mergedMap = new Map();
-        for (const it of fetchedOfficial) {
-          mergedMap.set(it.id, it);
-        }
-        for (const oldItem of Array.isArray(existingArchive) ? existingArchive : []) {
-          if (!oldItem || !oldItem.id) continue;
-          if (/^news-[23]$/.test(String(oldItem.id))) continue; // Replace stale static balance/season seeds with live articles
-          if (!mergedMap.has(oldItem.id)) {
-            mergedMap.set(oldItem.id, oldItem);
-          }
-        }
-        const sortedArchive = sortNewsArchive(Array.from(mergedMap.values())).slice(0, 60);
-        await writeStore('remote_news', NEWS_FILE, sortedArchive);
-        lastOfficialNewsSyncAt = Date.now();
-        return sortedArchive;
-      }
-      lastOfficialNewsSyncAt = Date.now();
-      return existingArchive;
-    } catch (err) {
-      logServerNonFatal('news-sync', err);
-      return readStore('remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS);
-    } finally {
-      newsSyncInFlight = null;
-    }
-  })();
-
-  return newsSyncInFlight;
+// Uygulamaya, yönetici paneline ve paylaşım sayfasına giden tek haber listesi.
+function listNewsFor(rawLang) {
+  const lang = resolveNewsLang(rawLang);
+  const live = liveNewsItems.filter((n) => Date.parse(n.endsAt) > Date.now() && !newsDesk.isRemoved(n.id));
+  return sortArchive([...readNewsArchive(), ...live].filter((n) => n?.id && (n.title || n.titleEn))).map((n) =>
+    n.facts ? localizeSupercellNews(n, lang) : localizeOwnNews(n, lang)
+  );
 }
 
 async function ensureMetaPoolSchemaVersion() {
@@ -1797,47 +1435,6 @@ async function ensureMetaPoolSchemaVersion() {
       writeStore('meta_decks_pool', META_POOL_FILE, seedList);
     }
   }
-  const currentNewsVer = Number(readStore('news_schema_version', NEWS_VERSION_FILE, 0) || 0);
-  if (currentNewsVer !== NEWS_SCHEMA_VERSION) {
-    const existingNews = readStore('remote_news', NEWS_FILE, []);
-    const seedNewsPath = path.join(__dirname, 'news-seed.json');
-    const seededNews = readJsonFile(seedNewsPath, []);
-    const pinnedById = new Map();
-    const mergedNewsMap = new Map();
-    for (const item of Array.isArray(existingNews) ? existingNews : []) {
-      if (!item || !item.id || String(item.id).startsWith('official-') || /^news-[23]$/.test(String(item.id))) continue;
-      if (item.pinned) pinnedById.set(String(item.id), true);
-      // Discard older sc-blog-* cached text/translations so clean parser & seed take over
-      if (String(item.id).startsWith('sc-blog-') && Number(item.parserVersion || 0) < NEWS_SCHEMA_VERSION) {
-        continue;
-      }
-      mergedNewsMap.set(item.id, item);
-    }
-    for (const sItem of Array.isArray(seededNews) ? seededNews : []) {
-      if (!sItem || !sItem.id) continue;
-      const isPinned = Boolean(pinnedById.get(String(sItem.id)) || sItem.pinned);
-      const cur = mergedNewsMap.get(sItem.id);
-      if (cur && Number(cur.parserVersion || 0) >= NEWS_SCHEMA_VERSION) {
-        mergedNewsMap.set(sItem.id, {
-          ...sItem,
-          ...cur,
-          pinned: isPinned,
-          translations: { ...(sItem.translations || {}), ...(cur.translations || {}) },
-        });
-      } else {
-        mergedNewsMap.set(sItem.id, {
-          ...sItem,
-          pinned: isPinned,
-        });
-      }
-    }
-    const nextNewsList = sortNewsArchive(Array.from(mergedNewsMap.values())).slice(0, 60);
-    await writeStore('remote_news', NEWS_FILE, nextNewsList);
-    await writeStore('news_schema_version', NEWS_VERSION_FILE, NEWS_SCHEMA_VERSION);
-    global.__cachedLiveNews = null;
-    global.__cachedLiveNewsAt = 0;
-    lastOfficialNewsSyncAt = 0;
-  }
 }
 
 async function initCloudStore() {
@@ -1853,13 +1450,14 @@ async function initCloudStore() {
     ['support_tickets', SUPPORT_FILE, []],
     ['admin_reports', ADMIN_REPORTS_FILE, []],
     ['deck_ratings', DECK_RATINGS_FILE, {}],
-    ['remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS],
-    ['news_schema_version', NEWS_VERSION_FILE, 0],
+    ['remote_news', NEWS_FILE, []],
+    ['news_desk', NEWS_DESK_FILE, {}],
     ['meta_decks_pool', META_POOL_FILE, []],
     ['meta_seen_battles', META_SEEN_BATTLES_FILE, []],
     ['meta_pool_version', META_POOL_VERSION_FILE, 0],
     ['telemetry_stats', TELEMETRY_FILE, { tabViews: {}, crashes: [] }],
     ['billing_purchases', BILLING_PURCHASES_FILE, {}],
+    ['app_version', APP_VERSION_FILE, APP_VERSION_DEFAULTS],
     ['user_prefs', PREFS_FILE, { lastTag: '#G9YV9GR8R', savedAccounts: [], savedDecks: [] }],
   ];
   for (const [key, filePath, fallback] of entries) {
@@ -2303,6 +1901,7 @@ function fetchSupercellOnce(endpoint, apiKey, timeoutMs = 10000) {
     };
 
     const req = https.request(options, (res) => {
+      res.setEncoding('utf8');
       let body = '';
       res.on('data', (chunk) => (body += chunk));
       res.on('end', () => {
@@ -2340,6 +1939,26 @@ function fetchSupercellOnce(endpoint, apiKey, timeoutMs = 10000) {
   });
 }
 
+const supercellHealth = {
+  count429: 0,
+  count5xx: 0,
+  lastErrorAt: null,
+  lastErrorSummary: '',
+};
+
+function recordSupercellError(statusCode, endpoint, msg = '') {
+  const cleanEp = String(endpoint || '').split('?')[0].slice(0, 80);
+  if (statusCode === 429) {
+    supercellHealth.count429 += 1;
+    supercellHealth.lastErrorAt = new Date().toISOString();
+    supercellHealth.lastErrorSummary = `429 Rate Limit (${cleanEp})`;
+  } else if (statusCode >= 500 || statusCode === 0) {
+    supercellHealth.count5xx += 1;
+    supercellHealth.lastErrorAt = new Date().toISOString();
+    supercellHealth.lastErrorSummary = `${statusCode || 'ERR'} ${String(msg || 'Upstream error').slice(0, 80)} (${cleanEp})`;
+  }
+}
+
 async function fetchFromSupercell(endpoint, apiKey, options = {}) {
   if (!apiKey) {
     return {
@@ -2357,6 +1976,9 @@ async function fetchFromSupercell(endpoint, apiKey, options = {}) {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       const res = await fetchSupercellOnce(endpoint, apiKey, timeoutMs);
+      if (res.status === 429 || (res.status >= 500 && res.status < 600)) {
+        recordSupercellError(res.status, endpoint);
+      }
       const isRetryableStatus = res.status === 429 || (res.status >= 500 && res.status < 600);
       if (isRetryableStatus && attempt < maxRetries) {
         const headerSec = parseInt(String(res.retryAfterHeader || ''), 10);
@@ -2370,6 +1992,7 @@ async function fetchFromSupercell(endpoint, apiKey, options = {}) {
       return { status: res.status, data: res.data };
     } catch (err) {
       lastError = err;
+      recordSupercellError(0, endpoint, err?.message || 'Fetch error');
       if (attempt < maxRetries) {
         await waitMs(500 * Math.pow(2, attempt) + Math.floor(Math.random() * 150));
         continue;
@@ -3806,8 +3429,8 @@ function sortMetaDecksList(decks, sortMode = 'popular', playerIndex = null) {
       if (b.compat !== a.compat) return b.compat - a.compat;
       const ua = Number(a.deck?.uses || 0);
       const ub = Number(b.deck?.uses || 0);
-      const wa = Number(a.deck?.winRate) || 0;
-      const wb = Number(b.deck?.winRate) || 0;
+      const wa = Number(a.deck?.smoothedWinRate ?? a.deck?.winRate) || 0;
+      const wb = Number(b.deck?.smoothedWinRate ?? b.deck?.winRate) || 0;
       if (Math.abs(wb - wa) > 0.25) return wb - wa;
       if (ub !== ua) return ub - ua;
       return b.avgLvlRatio - a.avgLvlRatio;
@@ -4057,6 +3680,49 @@ async function getMetaDecksData(apiKey, forceRefresh = false) {
   return metaEngineInFlight;
 }
 
+function selectCompetitiveMetaDecks(engineDecks) {
+  const rawDecks = Array.isArray(engineDecks) ? engineDecks : [];
+  const competitive = rawDecks.filter(
+    (d) =>
+      (d.source !== 'live-api' || Number(d.arenaNum || 0) >= 15) &&
+      Array.isArray(d.cards) &&
+      d.cards.some((c) => Boolean(c?.evo || c?.hero))
+  );
+  return competitive.length >= 12 ? competitive : rawDecks;
+}
+
+// Ortak havuz ve oyuncudan bağımsız listeler, meta önbelleğindeki deste dizisine bağlı tutulur:
+// havuz yenilendiğinde dizi değişir ve eski sonuç kendiliğinden geçersiz olur.
+const curatedMetaCache = new WeakMap();
+
+function getCuratedMetaDecks(engineDecks, sortMode, { filterCardIds = [], playerIndex = null } = {}) {
+  const sort = ['winrate', 'bestforme', 'latest'].includes(sortMode) ? sortMode : 'popular';
+  let entry = filterCardIds.length === 0 ? curatedMetaCache.get(engineDecks) : null;
+  if (!entry) {
+    entry = { pool: buildMetaPool(selectCompetitiveMetaDecks(engineDecks), { filterCardIds }), lists: {} };
+    if (filterCardIds.length === 0) curatedMetaCache.set(engineDecks, entry);
+  }
+  if (sort === 'latest') return { decks: sortMetaDecksList(entry.pool.decks, 'latest') };
+  if (sort === 'bestforme' && playerIndex) {
+    return curateMetaPool(entry.pool, {
+      sort,
+      rankForPlayer: (decks) => sortMetaDecksList(decks, 'bestforme', playerIndex),
+    });
+  }
+  const listKey = sort === 'winrate' ? 'winrate' : 'popular';
+  if (!entry.lists[listKey]) entry.lists[listKey] = curateMetaPool(entry.pool, { sort: listKey });
+  return entry.lists[listKey];
+}
+
+// Yönetici özeti: kullanıcıların Popüler sekmesinde gördüğü temizlenmiş deste ve sayfa sayısı.
+function summarizeCuratedMeta(engineDecks) {
+  const totalDecks =
+    Array.isArray(engineDecks) && engineDecks.length > 0
+      ? getCuratedMetaDecks(engineDecks, 'popular').decks.length
+      : 0;
+  return { totalDecks, totalPages: Math.max(1, Math.ceil(totalDecks / META_PAGE_SIZE)) };
+}
+
 const GUEST_VOTER_ID_RE = /^v-[a-z0-9]{10,28}$/;
 
 function isValidGuestVoterId(id) {
@@ -4134,6 +3800,7 @@ function summarizeDeckRatings(voterKey) {
 }
 
 const server = http.createServer(async (req, res) => {
+  try {
   const { allowedOrigin } = resolveAllowedCorsOrigin(req);
   res.setHeader('Vary', 'Origin');
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -4298,43 +3965,21 @@ const server = http.createServer(async (req, res) => {
       return picked;
     };
 
-    const storedNews = readStore('remote_news', NEWS_FILE, []);
-    const seedNews = readJsonFile(path.join(__dirname, 'news-seed.json'), []);
-    const allCandidates = [
-      ...(Array.isArray(storedNews) ? storedNews : []),
-      ...(Array.isArray(seedNews) ? seedNews : []),
-      ...DEFAULT_NEWS_ITEMS,
-    ];
-    const found = allCandidates.find((n) => n && String(n.id) === String(newsId)) || null;
-
     const queryLang = String(url.searchParams.get('lang') || '').trim().toLowerCase();
     const acceptLang = String(req.headers['accept-language'] || '').toLowerCase();
     const useTr = queryLang ? queryLang === 'tr' : acceptLang.startsWith('tr') || !queryLang;
+    const found = listNewsFor(useTr ? 'tr' : 'en').find((n) => String(n.id) === String(newsId)) || null;
 
-    const rawItemTitle = found
-      ? (useTr ? found.translations?.tr?.title || found.title : found.titleEn || found.title)
-      : useTr
-      ? 'Royale HUB — Güncel Clash Royale Haberleri & Meta'
-      : 'Royale HUB — Clash Royale News & Meta Tracker';
-    const rawItemSummary = found
-      ? (useTr
-          ? found.translations?.tr?.summary || found.summary
-          : found.summaryEn || found.summary)
-      : useTr
-      ? 'En güncel Clash Royale denge değişiklikleri, sezon haberleri ve topluluk desteleri Royale HUB uygulamasında!'
-      : 'Live Clash Royale balance updates, season news, and personalized meta decks inside Royale HUB!';
-    const rawItemBody = found
-      ? (useTr
-          ? found.translations?.tr?.fullContent || found.fullContent || rawItemSummary
-          : found.fullContentEn || found.fullContent || rawItemSummary)
-      : rawItemSummary;
-    const shareLangCode = useTr ? 'tr' : 'en';
-    const itemTitle = polishNewsTranslation(rawItemTitle, shareLangCode);
-    const itemSummary = formatNewsStatSpacing(polishNewsTranslation(rawItemSummary, shareLangCode));
-    const itemBody = formatNewsStatSpacing(polishNewsTranslation(rawItemBody, shareLangCode));
-    const itemTag = found
-      ? (useTr ? found.tag : found.tagEn || found.tag)
-      : '📰 ROYALE HUB';
+    const itemTitle =
+      found?.title ||
+      (useTr ? 'Royale HUB — Güncel Clash Royale Haberleri & Meta' : 'Royale HUB — Clash Royale News & Meta Tracker');
+    const itemSummary =
+      found?.summary ||
+      (useTr
+        ? 'En güncel Clash Royale denge değişiklikleri, sezon haberleri ve topluluk desteleri Royale HUB uygulamasında!'
+        : 'Live Clash Royale balance updates, season news, and personalized meta decks inside Royale HUB!');
+    const itemBody = found?.fullContent || itemSummary;
+    const itemTag = found?.tag || '📰 ROYALE HUB';
     const itemImage =
       found?.imageUrl && /^https?:\/\//i.test(found.imageUrl) ? found.imageUrl : '';
     let formattedDate = '';
@@ -4456,8 +4101,8 @@ const server = http.createServer(async (req, res) => {
         ? 'Kaynak: Royale HUB Yönetici Duyurusu'
         : 'Source: Royale HUB Admin Announcement'
       : useTr
-      ? 'Kaynak: Clash Royale Resmi Duyurusu'
-      : 'Source: Clash Royale Official Announcement';
+      ? 'Royale HUB haberi (resmi değildir)'
+      : 'Royale HUB news (unofficial)';
 
     const html = `<!DOCTYPE html>
 <html lang="${useTr ? 'tr' : 'en'}">
@@ -4874,6 +4519,8 @@ const server = http.createServer(async (req, res) => {
         latestVersionCode: latest,
         minSupportedVersionCode: min,
         forceUpdate: parsed?.forceUpdate === true,
+        maintenanceMode: parsed?.maintenanceMode === true,
+        maintenanceMessage: String(parsed?.maintenanceMessage || '').trim().slice(0, 240),
         updatedAt: new Date().toISOString(),
       };
       writeStore('app_version', APP_VERSION_FILE, next);
@@ -5494,6 +5141,8 @@ const server = http.createServer(async (req, res) => {
       hasEncryptedRecovery: Boolean(found.recoveryEncrypted),
       isPro: hasProAccess(found),
       proExpiresAt: found.proExpiresAt || null,
+      proPlanType: found.proPlanType || null,
+      proBasePlanId: found.proBasePlanId || null,
       isAdmin: isUserAdmin(found),
     };
   }
@@ -6467,56 +6116,13 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const parsed = await readPostBody(req);
-      const rawStats = readStore('telemetry_stats', TELEMETRY_FILE, {
-        tabViews: {},
-        crashes: [],
-        softGateEvents: { shown: 0, dismissed: 0, cta_click: 0 },
-      });
-      const stats = {
-        tabViews: rawStats && typeof rawStats.tabViews === 'object' ? { ...rawStats.tabViews } : {},
-        crashes: Array.isArray(rawStats?.crashes) ? [...rawStats.crashes] : [],
-        softGateEvents:
-          rawStats && typeof rawStats.softGateEvents === 'object'
-            ? { ...rawStats.softGateEvents }
-            : { shown: 0, dismissed: 0, cta_click: 0 },
-      };
-      const evType = String(parsed.type || '').trim();
-      if (evType === 'tab_view') {
-        const tab = String(parsed.tab || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
-        if (tab) {
-          stats.tabViews[tab] = (Number(stats.tabViews[tab]) || 0) + 1;
-        }
-      } else if (evType === 'soft_gate') {
-        const act = String(parsed.action || '').trim();
-        const ALLOWED_SOFT_GATE = new Set(['shown', 'dismissed', 'cta_click']);
-        if (ALLOWED_SOFT_GATE.has(act)) {
-          stats.softGateEvents[act] = (Number(stats.softGateEvents[act]) || 0) + 1;
-        }
-      } else if (evType === 'crash') {
-        const createdAtIso = new Date().toISOString();
-        const fullStack = String(
-          parsed.stack || parsed.componentStack || parsed.stackSummary || ''
-        ).slice(0, 2000);
-        const tabName = String(parsed.tab || parsed.screen || '')
-          .trim()
-          .slice(0, 64);
-        stats.crashes.unshift({
-          id: 'cr-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
-          message: String(parsed.message || 'Unknown error').slice(0, 500),
-          stackSummary: String(parsed.stackSummary || fullStack).slice(0, 500),
-          stack: fullStack,
-          componentStack: String(
-            parsed.componentStack || parsed.stackSummary || ''
-          ).slice(0, 2000),
-          platform: String(parsed.platform || 'unknown').slice(0, 32),
-          appVersion: String(parsed.appVersion || '1.0.9').slice(0, 32),
-          ...(tabName ? { tab: tabName, screen: tabName } : {}),
-          createdAt: createdAtIso,
-          timestamp: createdAtIso,
-        });
-        stats.crashes = stats.crashes.slice(0, 50);
+      const caller = getAuthUserFromRequest(req);
+      if (caller?.isAdmin && String(parsed.type || '').trim() !== 'crash') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: true, skippedAdmin: true }));
       }
-      writeStore('telemetry_stats', TELEMETRY_FILE, stats);
+      const rawStats = readStore('telemetry_stats', TELEMETRY_FILE, { tabViews: {}, crashes: [] });
+      writeStore('telemetry_stats', TELEMETRY_FILE, applyTelemetryEvent(rawStats, parsed));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ ok: true }));
     } catch (e) {
@@ -6536,40 +6142,98 @@ const server = http.createServer(async (req, res) => {
       return res.end(JSON.stringify({ error: 'FORBIDDEN' }));
     }
     const rawStats = readStore('telemetry_stats', TELEMETRY_FILE, { tabViews: {}, crashes: [] });
-    const tabViews = rawStats && typeof rawStats.tabViews === 'object' ? rawStats.tabViews : {};
-    const crashes = (Array.isArray(rawStats?.crashes) ? rawStats.crashes : [])
-      .map((cr, idx) => {
-        if (!cr || typeof cr !== 'object') return null;
-        const createdAt = String(cr.createdAt || cr.timestamp || '');
-        const stackText = String(cr.stack || cr.componentStack || cr.stackSummary || '');
-        const tabName = String(cr.tab || cr.screen || '');
-        return {
-          ...cr,
-          id: String(cr.id || `cr-${idx}`),
-          message: String(cr.message || 'Unknown error'),
-          stack: stackText,
-          componentStack: String(cr.componentStack || cr.stackSummary || ''),
-          stackSummary: String(cr.stackSummary || stackText).slice(0, 500),
-          platform: String(cr.platform || 'unknown'),
-          appVersion: String(cr.appVersion || ''),
-          ...(tabName ? { tab: tabName, screen: tabName } : {}),
-          createdAt,
-          timestamp: String(cr.timestamp || createdAt),
-        };
-      })
-      .filter(Boolean)
-      .sort((a, b) => (Date.parse(b.createdAt || 0) || 0) - (Date.parse(a.createdAt || 0) || 0))
-      .slice(0, 50);
-    const totalTabViews = Object.values(tabViews).reduce((sum, v) => sum + (Number(v) || 0), 0);
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify(buildAdminTelemetry(rawStats)));
+  }
+
+  if (
+    (url.pathname === '/api/admin/telemetry/delete-crash' ||
+      url.pathname === '/api/admin/telemetry/crash-status') &&
+    req.method === 'POST'
+  ) {
+    const admin = getAuthUserFromRequest(req);
+    if (!admin) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+    }
+    if (!isUserAdmin(admin)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'FORBIDDEN' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const rawStats = readStore('telemetry_stats', TELEMETRY_FILE, { tabViews: {}, crashes: [] });
+      const nextStats = url.pathname.endsWith('/crash-status')
+        ? setCrashStatus(rawStats, parsed, parsed?.resolved === true)
+        : deleteCrash(rawStats, parsed);
+      writeStore('telemetry_stats', TELEMETRY_FILE, nextStats);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(
+        JSON.stringify({ ok: true, crashes: nextStats.crashes, totalCrashes: nextStats.crashes.length })
+      );
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
+  }
+
+  if (url.pathname === '/api/admin/api-health' && req.method === 'GET') {
+    const admin = getAuthUserFromRequest(req);
+    if (!admin) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+    }
+    if (!isUserAdmin(admin)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'FORBIDDEN' }));
+    }
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(
       JSON.stringify({
-        tabViews,
-        crashes,
-        totalTabViews,
-        totalCrashes: crashes.length,
+        ok: true,
+        supercell: { ...supercellHealth },
+        meta: {
+          updatedAt: cachedMetaEngine?.ts ? new Date(cachedMetaEngine.ts).toISOString() : null,
+          ...summarizeCuratedMeta(cachedMetaEngine?.decks),
+          liveBattleCount: Number(cachedMetaEngine?.liveBattleCount || 0),
+          source: cachedMetaEngine?.source || null,
+        },
+        news: newsDesk.getHealth(),
       })
     );
+  }
+
+  if (url.pathname === '/api/admin/cache/refresh' && req.method === 'POST') {
+    const admin = getAuthUserFromRequest(req);
+    if (!admin) {
+      res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'AUTH_REQUIRED' }));
+    }
+    if (!isUserAdmin(admin)) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'FORBIDDEN' }));
+    }
+    try {
+      const engineRes = await getMetaDecksData(SUPERCELL_API_KEY, true);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(
+        JSON.stringify({
+          ok: true,
+          supercell: { ...supercellHealth },
+          meta: {
+            updatedAt: engineRes?.ts ? new Date(engineRes.ts).toISOString() : new Date().toISOString(),
+            ...summarizeCuratedMeta(engineRes?.decks),
+            liveBattleCount: Number(engineRes?.liveBattleCount || 0),
+            source: engineRes?.source || null,
+          },
+          news: newsDesk.getHealth(),
+        })
+      );
+    } catch (e) {
+      logServerNonFatal('admin-cache-refresh', e);
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'CACHE_REFRESH_FAILED' }));
+    }
   }
 
   if (url.pathname === '/api/admin/telemetry/clear-crashes' && req.method === 'POST') {
@@ -6583,14 +6247,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(JSON.stringify({ error: 'FORBIDDEN' }));
     }
     const rawStats = readStore('telemetry_stats', TELEMETRY_FILE, { tabViews: {}, crashes: [] });
-    const nextStats = {
-      tabViews: rawStats && typeof rawStats.tabViews === 'object' ? rawStats.tabViews : {},
-      crashes: [],
-      ...(rawStats && typeof rawStats.softGateEvents === 'object'
-        ? { softGateEvents: rawStats.softGateEvents }
-        : {}),
-    };
-    writeStore('telemetry_stats', TELEMETRY_FILE, nextStats);
+    writeStore('telemetry_stats', TELEMETRY_FILE, clearCrashes(rawStats));
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({ ok: true, totalCrashes: 0, crashes: [] }));
   }
@@ -6758,7 +6415,6 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'NEWS_FIELDS_REQUIRED' }));
       }
-      const existing = readStore('remote_news', NEWS_FILE, []);
       const nowIso = new Date().toISOString();
       const entry = {
         id: 'news-' + Date.now(),
@@ -6788,10 +6444,10 @@ const server = http.createServer(async (req, res) => {
       const altLang = sourceLang === 'en' ? 'tr' : 'en';
       await translateNewsItemToLang(entry, altLang).catch((err) => logServerNonFatal('admin-news-tr', err));
 
-      const updated = sortNewsArchive([entry, ...(Array.isArray(existing) ? existing : [])]).slice(0, 60);
-      await writeStore('remote_news', NEWS_FILE, updated);
+      // Çeviri sürerken arşiv değişmiş olabilir; en son hâline eklenir.
+      await writeStore('remote_news', NEWS_FILE, sortArchive([entry, ...readNewsArchive()]).slice(0, 60));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true, item: entry, items: updated }));
+      return res.end(JSON.stringify({ ok: true, item: entry, items: listNewsFor(sourceLang) }));
     } catch (e) {
       logServerNonFatal('admin-news-add', e);
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -6812,15 +6468,13 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ error: 'NEWS_ID_REQUIRED' }));
       }
-      const existing = readStore('remote_news', NEWS_FILE, []);
-      const updated = sortNewsArchive(
-        (Array.isArray(existing) ? existing : []).map((n) =>
-          n && n.id === newsId ? { ...n, pinned: Boolean(parsed.pinned) } : n
-        )
+      await writeStore(
+        'remote_news',
+        NEWS_FILE,
+        sortArchive(readNewsArchive().map((n) => (n?.id === newsId ? { ...n, pinned: Boolean(parsed.pinned) } : n)))
       );
-      await writeStore('remote_news', NEWS_FILE, updated);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true, items: updated }));
+      return res.end(JSON.stringify({ ok: true, items: listNewsFor(parsed.lang || 'tr') }));
     } catch (e) {
       logServerNonFatal('admin-news-pin', e);
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -6836,13 +6490,9 @@ const server = http.createServer(async (req, res) => {
     }
     try {
       const parsed = await readPostBody(req);
-      const existing = readStore('remote_news', NEWS_FILE, []);
-      const updated = sortNewsArchive(
-        (Array.isArray(existing) ? existing : []).filter((n) => n.id !== parsed.newsId)
-      );
-      await writeStore('remote_news', NEWS_FILE, updated);
+      await newsDesk.remove(parsed.newsId);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ ok: true, items: updated }));
+      return res.end(JSON.stringify({ ok: true, items: listNewsFor(parsed.lang || 'tr') }));
     } catch (e) {
       logServerNonFatal('admin-news-delete', e);
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -6951,7 +6601,29 @@ const server = http.createServer(async (req, res) => {
       const idx = list.findIndex((t) => t.id === parsed.ticketId);
       if (idx >= 0) {
         list[idx].status = 'closed';
+        writeStore('support_tickets', SUPPORT_FILE, list);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true, items: list.filter((t) => !t.hiddenByAdmin) }));
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'BAD_REQUEST' }));
+    }
+  }
+
+  if (url.pathname === '/api/admin/support/delete' && req.method === 'POST') {
+    const adminUser = getAuthUserFromRequest(req);
+    if (!adminUser?.isAdmin) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: 'ADMIN_REQUIRED' }));
+    }
+    try {
+      const parsed = await readPostBody(req);
+      const list = [...readStore('support_tickets', SUPPORT_FILE, [])];
+      const idx = list.findIndex((t) => t.id === parsed.ticketId);
+      if (idx >= 0) {
         list[idx].hiddenByAdmin = true;
+        list[idx].status = 'closed';
         writeStore('support_tickets', SUPPORT_FILE, list);
       }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -6990,6 +6662,7 @@ const server = http.createServer(async (req, res) => {
         isAdmin: isUserAdmin(u),
         isPro: hasProAccess(u),
         proExpiresAt: u.proExpiresAt || null,
+        proSource: u.proGrantSource || (u.proPurchaseToken ? 'store' : hasProAccess(u) ? 'manual' : null),
         createdAt: u.createdAt,
         currentPassword,
         recoveryWords,
@@ -7290,7 +6963,7 @@ const server = http.createServer(async (req, res) => {
     const filterCardIds = cardIdsParam
       ? cardIdsParam.split(',').map((x) => Number(x.trim())).filter(Boolean)
       : [];
-    const pageSize = 12;
+    const pageSize = META_PAGE_SIZE;
     try {
       let playerIndex = null;
       if (sortParam === 'bestforme' && rawPlayerTag) {
@@ -7308,47 +6981,7 @@ const server = http.createServer(async (req, res) => {
       }
       const engineResult = await getMetaDecksData(customKey, forceRefresh);
       const rawDecks = Array.isArray(engineResult?.decks) ? engineResult.decks : [];
-      const competitiveDecks = rawDecks.filter(
-        (d) =>
-          (d.source !== 'live-api' || Number(d.arenaNum || 0) >= 15) &&
-          Array.isArray(d.cards) &&
-          d.cards.some((c) => Boolean(c?.evo || c?.hero))
-      );
-      const baseDecks = competitiveDecks.length >= 12 ? competitiveDecks : rawDecks;
-      const minBrowseUses = sortParam === 'winrate' ? 12 : sortParam === 'bestforme' ? 6 : 8;
-      let scopedDecks = baseDecks;
-      if (filterCardIds.length === 0) {
-        const highSample = baseDecks.filter(
-          (d) => d.source !== 'live-api' || Number(d.uses || 0) >= minBrowseUses
-        );
-        if (highSample.filter((d) => d.source === 'live-api').length >= 24) {
-          scopedDecks = highSample;
-        }
-      }
-      const sortedDecks = sortMetaDecksList(scopedDecks, sortParam, playerIndex);
-      const filteredDecks =
-        filterCardIds.length > 0
-          ? sortedDecks.filter((d) => {
-              const deckIds = new Set((d.cards || []).map((c) => Number(c.id || 0)));
-              return filterCardIds.every((fid) => deckIds.has(fid));
-            })
-          : sortedDecks;
-      let finalDecks = filteredDecks;
-      if (sortParam === 'bestforme' && playerIndex) {
-        const adapted = buildPersonalized100MetaDecks(
-          filteredDecks,
-          playerIndex,
-          getOfficialCardIndexes(),
-          filterCardIds
-        );
-        if (adapted.length > 0) {
-          const adaptedVariantKeys = new Set(adapted.map((d) => buildDeckVariantKey(d.cards)));
-          finalDecks = [
-            ...adapted,
-            ...filteredDecks.filter((d) => !adaptedVariantKeys.has(buildDeckVariantKey(d.cards))),
-          ];
-        }
-      }
+      let finalDecks = getCuratedMetaDecks(rawDecks, sortParam, { filterCardIds, playerIndex }).decks;
       const seenMetaIds = new Set();
       finalDecks = finalDecks.filter((d) => {
         const idKey = String(d?.id || '');
@@ -7570,252 +7203,32 @@ const server = http.createServer(async (req, res) => {
 
   // 1.5) UZAKTAN YÖNETİLEBİLİR & OTOMATİK CANLI HABERLER (/api/news)
   if (url.pathname === '/api/news' && req.method === 'GET') {
-    const reqLang = String(url.searchParams.get('lang') || 'tr').trim().toLowerCase() || 'tr';
+    const reqLang = resolveNewsLang(url.searchParams.get('lang'));
     const wantsNewsRefresh = url.searchParams.get('refresh') === '1';
     const newsRefreshUser = wantsNewsRefresh ? getAuthUserFromRequest(req) : null;
     const forceNewsRefresh =
       wantsNewsRefresh &&
       (Boolean(newsRefreshUser?.isAdmin) || !isRateLimited(req, 'force_refresh_news', 2, 3 * 60 * 1000, newsRefreshUser));
 
-    let archive = readStore('remote_news', NEWS_FILE, []);
-    const hasOfficialBlog = Array.isArray(archive) && archive.some((n) => String(n?.id || '').startsWith('sc-blog-'));
-    const cacheStale = !hasOfficialBlog || Date.now() - lastOfficialNewsSyncAt > NEWS_SYNC_INTERVAL_MS;
+    // Uygulama isteği 12 saniyede keser; Supercell ya da çeviri yavaşsa eldeki haberler hemen gönderilir.
+    const readyNews = readNewsArchive().some((n) => n?.facts);
+    if (forceNewsRefresh || !readyNews) await withinMs(refreshNews({ force: true }), 7000);
+    else if (Date.now() - newsDesk.lastOkAt() > NEWS_SYNC_INTERVAL_MS) refreshNews();
+    await withinMs(prepareNewsLang(reqLang), 4000);
 
-    if (forceNewsRefresh || !hasOfficialBlog) {
-      archive = await syncOfficialClashRoyaleNews({
-        force: forceNewsRefresh,
-        prewarmLangs: reqLang && reqLang !== 'en' ? [reqLang] : ['tr'],
-      }).catch((err) => {
-        logServerNonFatal('news-route-sync', err);
-        return readStore('remote_news', NEWS_FILE, DEFAULT_NEWS_ITEMS);
-      });
-    } else if (cacheStale) {
-      syncOfficialClashRoyaleNews({
-        force: false,
-        prewarmLangs: reqLang && reqLang !== 'en' ? [reqLang] : ['tr'],
-      }).catch((err) => logServerNonFatal('news-bg-sync', err));
-    }
-
-    let liveApiItems = [];
-    try {
-      const nowMs = Date.now();
-      if (forceNewsRefresh || !global.__cachedLiveNews || nowMs - (global.__cachedLiveNewsAt || 0) > 15 * 60 * 1000) {
-        const built = [];
-        const existingById = new Map(
-          (Array.isArray(archive) ? archive : []).filter((n) => n && n.id).map((n) => [String(n.id), n])
-        );
-
-        const [gtRes, chRes] = await Promise.all([
-          fetchFromSupercell('/globaltournaments', customKey).catch(() => ({ status: 0, data: null })),
-          fetchFromSupercell('/challenges', customKey).catch(() => ({ status: 0, data: null })),
-        ]);
-
-        const tournaments = gtRes?.data?.items || [];
-        if (tournaments.length > 0) {
-          const gt = tournaments[0];
-          const gtId = `live-gt-${gt.tag || 'current'}`;
-          const prevGt = existingById.get(gtId);
-          const gtPublishedAt = prevGt?.publishedAt || gt.startTime || new Date().toISOString();
-          built.push({
-            id: gtId,
-            source: 'supercell_api',
-            sourceLang: 'tr',
-            category: 'season',
-            pinned: Boolean(prevGt?.pinned),
-            tag: '🏆 CANLI KÜRESEL TURNUVA',
-            tagEn: '🏆 LIVE GLOBAL TOURNAMENT',
-            tagColor: '#FFB800',
-            publishedAt: gtPublishedAt,
-            title: gt.title || 'Küresel Turnuva Aktif!',
-            titleEn: gt.title || 'Global Tournament Active!',
-            summary: `Resmi Clash Royale API üzerinden canlı alındı. Maksimum kayıp hakkı: ${gt.maxLosses || 5}, seviye sınırı: ${gt.minExpLevel || 1}.`,
-            summaryEn: `Fetched live from the official Clash Royale API. Max losses: ${gt.maxLosses || 5}, min king level: ${gt.minExpLevel || 1}.`,
-            fullContent: `Resmi Clash Royale API üzerinden canlı alındı. Oyun Modu: ${gt.gameMode?.name || 'Turnuva Modu'}. Maksimum kayıp hakkı: ${gt.maxLosses || 5}, minimum kral seviyesi: ${gt.minExpLevel || 1}.`,
-            fullContentEn: `Fetched live from the official Clash Royale API. Game Mode: ${gt.gameMode?.name || 'Tournament Mode'}. Max losses: ${gt.maxLosses || 5}, min king level: ${gt.minExpLevel || 1}.`,
-            highlights: [`🎮 Oyun Modu: ${gt.gameMode?.name || 'Turnuva Modu'}`],
-            highlightsEn: [`🎮 Game Mode: ${gt.gameMode?.name || 'Tournament Mode'}`],
-            imageUrl: prevGt?.imageUrl || '',
-            sourceUrl: 'https://supercell.com/en/games/clashroyale/blog/',
-            translations: prevGt?.translations || {},
-          });
-        }
-
-        const challengeGroups = chRes?.data || [];
-        if (Array.isArray(challengeGroups) && challengeGroups.length > 0) {
-          const firstGroup = challengeGroups[0];
-          const ch = firstGroup?.challenges?.[0];
-          if (ch) {
-            const chId = `live-ch-${ch.id || 'current'}`;
-            const prevCh = existingById.get(chId);
-            const chPublishedAt = prevCh?.publishedAt || firstGroup.startTime || new Date().toISOString();
-            built.push({
-              id: chId,
-              source: 'supercell_api',
-              sourceLang: 'en',
-              category: 'season',
-              pinned: Boolean(prevCh?.pinned),
-              tag: '⚔️ CANLI MÜCADELE & ETKİNLİK',
-              tagEn: '⚔️ LIVE CHALLENGE & EVENT',
-              tagColor: '#D946EF',
-              publishedAt: chPublishedAt,
-              title: ch.name || 'Özel Mücadele Etkinliği',
-              titleEn: ch.name || 'Special Challenge Event',
-              summary: ch.description || 'Resmi Clash Royale API üzerinden alınan güncel oyun içi mücadele etkinliği.',
-              summaryEn: ch.description || 'Current in-game challenge fetched live from the official Clash Royale API.',
-              fullContent: ch.description || 'Current in-game challenge fetched live from the official Clash Royale API.',
-              fullContentEn: ch.description || 'Current in-game challenge fetched live from the official Clash Royale API.',
-              highlights: [`🏅 Hedef Galibiyet: ${ch.maxWins || '-'} • Maksimum Kayıp: ${ch.maxLosses || '-'}`],
-              highlightsEn: [`🏅 Max Wins: ${ch.maxWins || '-'} • Max Losses: ${ch.maxLosses || '-'}`],
-              imageUrl: prevCh?.imageUrl || '',
-              sourceUrl: 'https://supercell.com/en/games/clashroyale/blog/',
-              translations: prevCh?.translations || {},
-            });
-          }
-        }
-
-        if (built.length > 0) {
-          const seenIds = new Set();
-          const combinedArchive = [];
-          for (const item of [...built, ...(Array.isArray(archive) ? archive : [])]) {
-            if (!item || !item.id || seenIds.has(item.id)) continue;
-            seenIds.add(item.id);
-            combinedArchive.push(item);
-          }
-          archive = sortNewsArchive(combinedArchive).slice(0, 60);
-          await writeStore('remote_news', NEWS_FILE, archive);
-          global.__cachedLiveNews = built;
-          global.__cachedLiveNewsAt = nowMs;
-        }
-      }
-      liveApiItems = global.__cachedLiveNews || [];
-    } catch (liveErr) {
-      logServerNonFatal('news-live-api', liveErr);
-      liveApiItems = [];
-    }
-
-    const latestArchive = readStore('remote_news', NEWS_FILE, Array.isArray(archive) && archive.length > 0 ? archive : DEFAULT_NEWS_ITEMS);
-    const mergedMap = new Map();
-    for (const item of [...(Array.isArray(latestArchive) ? latestArchive : []), ...liveApiItems]) {
-      if (!item || !item.id || String(item.id).startsWith('official-')) continue;
-      if (!mergedMap.has(item.id)) {
-        mergedMap.set(item.id, item);
-      }
-    }
-    const mergedList = sortNewsArchive(Array.from(mergedMap.values()));
-
-    let didTranslateAny = false;
-    const toTranslate = mergedList
-      .filter((it) => {
-        const srcLang = String(it.sourceLang || 'en').toLowerCase();
-        if (!reqLang || reqLang === srcLang) return false;
-        if (reqLang === 'en' && it.titleEn && it.summaryEn) return false;
-        const tr = it.translations?.[reqLang];
-        if (!tr?.title) return true;
-        if (String(it.id || '').startsWith('sc-blog-') && Number(tr.parserVersion || 0) < NEWS_SCHEMA_VERSION) {
-          return true;
-        }
-        return false;
-      })
-      .slice(0, 8);
-
-    if (toTranslate.length > 0) {
-      for (let i = 0; i < toTranslate.length; i += 4) {
-        const results = await Promise.all(
-          toTranslate.slice(i, i + 4).map((it) => translateNewsItemToLang(it, reqLang))
-        );
-        if (results.some(Boolean)) didTranslateAny = true;
-      }
-      if (didTranslateAny) {
-        await writeStore('remote_news', NEWS_FILE, mergedList.slice(0, 60));
-      }
-    }
-
-    const items = mergedList.map((rawItem) => {
-      const cat = normalizeNewsCategory(rawItem.category, rawItem.tag, rawItem.title, rawItem.sourceUrl || '');
-      const catMeta = NEWS_CATEGORY_META[cat] || NEWS_CATEGORY_META.season;
-      const srcLang = String(rawItem.sourceLang || 'en').toLowerCase();
-      const trCache = rawItem.translations?.[reqLang];
-      let locTitle = rawItem.title;
-      let locSummary = rawItem.summary;
-      let locFull = rawItem.fullContent || rawItem.summary;
-      let locHighlights = Array.isArray(rawItem.highlights) ? rawItem.highlights : [];
-      let locTag = rawItem.isAdmin && rawItem.tag ? rawItem.tag : getLocalizedCategoryTag(cat, reqLang, rawItem.tag);
-
-      if (reqLang && reqLang !== srcLang) {
-        if (trCache && trCache.title) {
-          locTitle = trCache.title;
-          locSummary = trCache.summary || locSummary;
-          locFull = trCache.fullContent || locSummary;
-          locHighlights = Array.isArray(trCache.highlights) && trCache.highlights.length > 0 ? trCache.highlights : locHighlights;
-        } else if (reqLang === 'en') {
-          locTitle = rawItem.titleEn || rawItem.title;
-          locSummary = rawItem.summaryEn || rawItem.summary;
-          locFull = rawItem.fullContentEn || rawItem.fullContent || locSummary;
-          locHighlights = rawItem.highlightsEn || rawItem.highlights || [];
-          locTag = rawItem.tagEn || getLocalizedCategoryTag(cat, 'en', rawItem.tag);
-        }
-        if (rawItem.isAdmin && reqLang !== srcLang) {
-          locTag = getLocalizedCategoryTag(cat, reqLang, rawItem.tagEn || rawItem.tag);
-        }
-      } else if (reqLang === 'en') {
-        locTag = rawItem.tagEn || getLocalizedCategoryTag(cat, 'en', rawItem.tag);
-      }
-
-      const { translations: _omitTrans, imageUrl: _omitExternalImg, ...cleanOut } = rawItem;
-      const mentionedCardIds =
-        Array.isArray(rawItem.mentionedCardIds) && rawItem.mentionedCardIds.length > 0
-          ? rawItem.mentionedCardIds
-          : extractMentionedCardIds(`${rawItem.titleEn || rawItem.title || ''}\n${rawItem.fullContentEn || rawItem.fullContent || ''}`);
-      const polishedTitle = polishNewsTranslation(locTitle, reqLang);
-      const polishedSummary = formatNewsStatSpacing(polishNewsTranslation(locSummary, reqLang));
-      const polishedFull = formatNewsStatSpacing(polishNewsTranslation(locFull, reqLang));
-      const editorialMeta = extractNewsStructuredMeta(
-        polishedFull,
-        cat,
-        locHighlights,
-        polishedTitle,
-        {
-          versionBadge: rawItem.versionBadge,
-          actionTab: rawItem.actionTab,
-        }
-      );
-      if (editorialMeta?.kind === 'balance' && editorialMeta.metaAdvice && reqLang && reqLang !== 'en') {
-        if (reqLang === 'tr') {
-          const bTop = editorialMeta.buffs?.[0]?.title || '';
-          const nTop = editorialMeta.nerfs?.[0]?.title || '';
-          editorialMeta.metaAdvice =
-            bTop && nTop
-              ? `Bu yamada ${bTop} gibi güçlenen kartlar kupa yolu metasında değer kazanırken, ${nTop} odaklı destelerde denge değişimi bekleniyor.`
-              : 'Güncel dengeleme sonrası kupa yolunda öne çıkan desteleri inceleyerek avantaj yakalayabilirsiniz.';
-        }
-      }
-      return {
-        ...cleanOut,
-        category: cat,
-        coverTheme: rawItem.coverTheme || cat,
-        mentionedCardIds,
-        pinned: Boolean(rawItem.pinned),
-        tag: locTag,
-        tagColor: rawItem.tagColor || catMeta.color,
-        title: polishedTitle,
-        summary: polishedSummary,
-        fullContent: polishedFull,
-        highlights: Array.isArray(locHighlights)
-          ? locHighlights.map((hl) => formatNewsStatSpacing(polishNewsTranslation(hl, reqLang)))
-          : [],
-        editorialMeta,
-        imageUrl: '',
-        sourceUrl: rawItem.sourceUrl || rawItem.articleUrl || '',
-      };
-    });
-
+    const items = listNewsFor(reqLang);
+    const lastSyncAt = newsDesk.lastOkAt();
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(
       JSON.stringify({
         ok: true,
         items,
+        cardUsage: buildCardUsage(
+          items,
+          cachedMetaEngine?.decks?.length > 0 ? getCuratedMetaDecks(cachedMetaEngine.decks, 'popular').decks : []
+        ),
         liveCount: items.filter((n) => n.source === 'supercell_blog' || n.source === 'supercell_api').length,
-        lastSyncAt: lastOfficialNewsSyncAt ? new Date(lastOfficialNewsSyncAt).toISOString() : null,
+        lastSyncAt: lastSyncAt ? new Date(lastSyncAt).toISOString() : null,
         updatedAt: new Date().toISOString(),
       })
     );
@@ -8233,6 +7646,15 @@ const server = http.createServer(async (req, res) => {
       privacyPolicy: '/privacy',
     })
   );
+  } catch (err) {
+    logServerNonFatal('http-server', err);
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'SERVER_ERROR', message: 'Internal server error' }));
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  }
 });
 
 function runServerMaintenance() {
@@ -8275,18 +7697,10 @@ if (require.main === module) {
     const maintIntervalTimer = setInterval(runServerMaintenance, 6 * 60 * 60 * 1000);
     if (typeof maintIntervalTimer.unref === 'function') maintIntervalTimer.unref();
 
-    const newsBootTimer = setTimeout(() => {
-      syncOfficialClashRoyaleNews({ force: false, prewarmLangs: ['tr'] }).catch((err) =>
-        logServerNonFatal('news-boot-sync', err)
-      );
-    }, 3000);
+    const newsBootTimer = setTimeout(refreshNews, 3000);
     if (typeof newsBootTimer.unref === 'function') newsBootTimer.unref();
 
-    const newsSyncTimer = setInterval(() => {
-      syncOfficialClashRoyaleNews({ force: true, prewarmLangs: ['tr'] }).catch((err) =>
-        logServerNonFatal('news-interval-sync', err)
-      );
-    }, NEWS_SYNC_INTERVAL_MS);
+    const newsSyncTimer = setInterval(refreshNews, NEWS_SYNC_INTERVAL_MS);
     if (typeof newsSyncTimer.unref === 'function') newsSyncTimer.unref();
 
     if (SUPERCELL_API_KEY) {
@@ -8774,6 +8188,8 @@ module.exports = {
   buildBilingualDeckTitle,
   ARENA_FALLBACK_PRESETS,
   getMetaDecksData,
+  getCuratedMetaDecks,
+  buildServerPlayerCardIndex,
   computeMetaDecayFactor,
   getDecayedMetaUses,
   isStaleMetaPoolEntry,
@@ -8791,4 +8207,5 @@ module.exports = {
   decryptRecoveryWord,
   SUPERCELL_API_KEY,
   isWeakPassword,
+  server,
 };
